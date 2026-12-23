@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "securevault-app",
+  "productName": "SecureVault",
   "version": "0.1.0",
   "identifier": "com.securevault.app",
   "build": {
@@ -12,13 +12,15 @@
   "app": {
     "windows": [
       {
-        "title": "securevault-app",
-        "width": 800,
-        "height": 600
+        "title": "SecureVault",
+        "width": 1000,
+        "height": 680,
+        "minWidth": 760,
+        "minHeight": 540
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:"
     }
   },
   "bundle": {

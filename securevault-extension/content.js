@@ -141,10 +141,11 @@
                 if (!content) return;
 
                 if (chrome.runtime.lastError || !response || !response.success) {
+                    const errText = (response && response.error) || "Make sure the desktop app is running and unlocked";
                     content.innerHTML = `
             <div class="sv-empty">
-              <p>Could not connect to SecureVault</p>
-              <p class="sv-hint">Make sure the desktop app is running</p>
+              <p>SecureVault unavailable</p>
+              <p class="sv-hint">${escapeHtml(errText)}</p>
             </div>
           `;
                     return;
@@ -199,10 +200,11 @@
                 if (!content) return;
 
                 if (chrome.runtime.lastError || !response || !response.success) {
+                    const errText = (response && response.error) || "Make sure the desktop app is running and unlocked";
                     content.innerHTML = `
             <div class="sv-empty">
-              <p>Could not connect to SecureVault</p>
-              <p class="sv-hint">Make sure the desktop app is running</p>
+              <p>SecureVault unavailable</p>
+              <p class="sv-hint">${escapeHtml(errText)}</p>
             </div>
           `;
                     return;
@@ -413,6 +415,26 @@
             createOverlay(field, formType);
         });
     }
+
+    // Listen for direct autofill commands triggered from the extension popup
+    chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+        if (request && request.action === "autofill") {
+            const targetPasswordField =
+                currentField ||
+                document.querySelector('input[type="password"]');
+
+            if (targetPasswordField) {
+                fillCredentials(targetPasswordField, {
+                    username: request.username || "",
+                    password: request.password || "",
+                });
+                removeOverlay();
+                sendResponse({ success: true });
+            } else {
+                sendResponse({ success: false, error: "No password field found on page" });
+            }
+        }
+    });
 
     // Start watching
     if (document.readyState === "loading") {

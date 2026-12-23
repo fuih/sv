@@ -22,8 +22,9 @@ document.addEventListener("DOMContentLoaded", () => {
     searchInput.addEventListener("input", filterPasswords);
     generateBtn.addEventListener("click", toggleGenerator);
     openAppBtn.addEventListener("click", () => {
-        // The native messaging will wake up the app
-        chrome.runtime.sendMessage({ action: "connect" });
+        // Re-probe connection and reload vault entries
+        checkConnection();
+        loadPasswords();
     });
 
     /**
@@ -36,10 +37,12 @@ document.addEventListener("DOMContentLoaded", () => {
                 return;
             }
 
-            if (response.success) {
-                setConnectionStatus("connected", "Connected to desktop app");
+            if (response.success && response.unlocked) {
+                setConnectionStatus("connected", "Connected — Vault unlocked");
+            } else if (response.success && !response.unlocked) {
+                setConnectionStatus("disconnected", "Vault locked — unlock in desktop app");
             } else {
-                setConnectionStatus("disconnected", "Desktop app not running");
+                setConnectionStatus("disconnected", response.error || "Desktop app not running");
             }
         });
     }
@@ -58,10 +61,11 @@ document.addEventListener("DOMContentLoaded", () => {
     function loadPasswords() {
         chrome.runtime.sendMessage({ action: "getAllPasswords" }, (response) => {
             if (chrome.runtime.lastError || !response || !response.success) {
+                const errMsg = (response && response.error) || "Make sure the desktop app is running and unlocked";
                 passwordList.innerHTML = `
           <div class="empty-state">
-            <p>Cannot connect to SecureVault</p>
-            <p class="hint">Make sure the desktop app is running</p>
+            <p>Vault unavailable</p>
+            <p class="hint">${escapeHtml(errMsg)}</p>
           </div>
         `;
                 return;

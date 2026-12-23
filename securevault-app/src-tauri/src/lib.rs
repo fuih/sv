@@ -1,19 +1,38 @@
 //! SecureVault - A secure password manager
-//! 
+//!
 //! This crate provides the Rust backend for SecureVault,
-//! handling encryption, database operations, and password generation.
+//! handling encryption, database operations, password generation,
+//! and local IPC for the browser autofill extension.
 
 pub mod commands;
 pub mod crypto;
 pub mod database;
+pub mod ipc;
 pub mod password;
 
 use commands::*;
+use std::sync::Arc;
+use tauri::{Emitter, RunEvent};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            // Ensure the vault DB handle is opened early for IPC requests
+            let _ = init_vault();
+
+            let app_handle = app.handle().clone();
+            let on_vault_changed = Arc::new(move || {
+                let _ = app_handle.emit("vault-updated", ());
+            });
+
+            if let Err(err) = ipc::start_ipc_server(on_vault_changed) {
+                eprintln!("Warning: failed to start SecureVault IPC server: {}", err);
+            }
+
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             // Vault management
             init_vault,
@@ -21,6 +40,7 @@ pub fn run() {
             setup_vault,
             unlock_vault,
             lock_vault,
+            change_master_password,
             // Password entries
             get_passwords,
             search_passwords,
@@ -32,6 +52,12 @@ pub fn run() {
             generate_password,
             check_password_strength,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application");
+
+    app.run(|_app_handle, event| {
+        if let RunEvent::Exit = event {
+            ipc::cleanup_ipc_file();
+        }
+    });
 }

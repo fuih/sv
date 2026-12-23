@@ -102,27 +102,41 @@ pub struct GeneratedPassword {
     pub entropy: f64,
 }
 
-/// Get the database path
-fn get_db_path() -> std::path::PathBuf {
+/// Get the SecureVault local data directory
+pub fn get_data_dir() -> std::path::PathBuf {
     let data_dir = dirs::data_local_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
         .join("SecureVault");
-    
+
     std::fs::create_dir_all(&data_dir).ok();
-    data_dir.join("vault.db")
+    data_dir
 }
 
-/// Initialize vault on app startup
+/// Get the database path
+fn get_db_path() -> std::path::PathBuf {
+    get_data_dir().join("vault.db")
+}
+
+/// Initialize vault on app startup (idempotent if already opened)
 #[tauri::command]
 pub fn init_vault() -> CommandResponse<VaultStatus> {
+    {
+        let vault_guard = VAULT.lock();
+        if let Some(vault) = vault_guard.as_ref() {
+            let initialized = vault.is_initialized().unwrap_or(false);
+            let unlocked = vault.is_unlocked();
+            return CommandResponse::ok(VaultStatus { initialized, unlocked });
+        }
+    }
+
     let db_path = get_db_path();
-    
+
     match Vault::open(&db_path) {
         Ok(vault) => {
             let initialized = vault.is_initialized().unwrap_or(false);
             let unlocked = vault.is_unlocked();
             *VAULT.lock() = Some(vault);
-            
+
             CommandResponse::ok(VaultStatus { initialized, unlocked })
         }
         Err(e) => CommandResponse::err(e.to_string()),
@@ -195,6 +209,40 @@ pub fn lock_vault() -> CommandResponse<bool> {
         Some(vault) => {
             vault.lock();
             CommandResponse::ok(true)
+        }
+        None => CommandResponse::err("Vault not opened".to_string()),
+    }
+}
+
+/// Change the master password and re-encrypt all entries
+#[tauri::command]
+pub fn change_master_password(
+    current_password: String,
+    new_password: String,
+) -> CommandResponse<bool> {
+    check_auto_lock();
+
+    if new_password.len() < 8 {
+        return CommandResponse::err("New password must be at least 8 characters".to_string());
+    }
+
+    let mut vault_guard = VAULT.lock();
+
+    match vault_guard.as_mut() {
+        Some(vault) => {
+            if !vault.is_unlocked() {
+                return CommandResponse::err("Vault is locked".to_string());
+            }
+            match vault.change_master_password(&current_password, &new_password) {
+                Ok(_) => {
+                    update_activity();
+                    CommandResponse::ok(true)
+                }
+                Err(DatabaseError::InvalidPassword) => {
+                    CommandResponse::err("Current master password is incorrect".to_string())
+                }
+                Err(e) => CommandResponse::err(e.to_string()),
+            }
         }
         None => CommandResponse::err("Vault not opened".to_string()),
     }

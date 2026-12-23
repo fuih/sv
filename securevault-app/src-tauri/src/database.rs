@@ -172,6 +172,74 @@ impl Vault {
         }
     }
 
+    /// Change the master password by verifying the current password and
+    /// atomically re-encrypting every entry under a fresh Argon2id salt/key.
+    pub fn change_master_password(
+        &mut self,
+        current_password: &str,
+        new_password: &str,
+    ) -> Result<(), DatabaseError> {
+        // Verify current master password explicitly
+        let current_salt: Vec<u8> = self.conn.query_row(
+            "SELECT value FROM vault_config WHERE key = 'salt'",
+            [],
+            |row| row.get(0),
+        )?;
+        if current_salt.len() != SALT_SIZE {
+            return Err(DatabaseError::Crypto(CryptoError::InvalidFormat));
+        }
+
+        let current_key = crypto::derive_key(current_password, &current_salt)?;
+        let verification: Vec<u8> = self.conn.query_row(
+            "SELECT value FROM vault_config WHERE key = 'verification'",
+            [],
+            |row| row.get(0),
+        )?;
+        let verification_str = String::from_utf8(verification)
+            .map_err(|_| DatabaseError::Crypto(CryptoError::InvalidFormat))?;
+
+        match crypto::decrypt_string(&current_key, &verification_str) {
+            Ok(decrypted) if decrypted == "SECUREVAULT_VERIFIED" => {}
+            _ => return Err(DatabaseError::InvalidPassword),
+        }
+
+        // Temporarily ensure unlocked with verified key to read all entries
+        self.encryption_key = Some(current_key);
+        let entries = self.get_all_entries()?;
+
+        // Derive fresh salt, key, and verification token
+        let new_salt = crypto::generate_salt();
+        let new_key = crypto::derive_key(new_password, &new_salt)?;
+        let new_verification = crypto::encrypt_string(&new_key, "SECUREVAULT_VERIFIED")?;
+
+        // Re-encrypt all entries atomically inside a transaction
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE vault_config SET value = ? WHERE key = 'salt'",
+            params![new_salt.as_slice()],
+        )?;
+        tx.execute(
+            "UPDATE vault_config SET value = ? WHERE key = 'verification'",
+            params![new_verification.as_bytes()],
+        )?;
+
+        for entry in &entries {
+            let username_enc = crypto::encrypt_string(&new_key, &entry.username)?;
+            let password_enc = crypto::encrypt_string(&new_key, &entry.password)?;
+            let notes_enc = crypto::encrypt_string(&new_key, &entry.notes)?;
+            tx.execute(
+                "UPDATE passwords
+                 SET username_encrypted = ?, password_encrypted = ?, notes_encrypted = ?, updated_at = datetime('now')
+                 WHERE id = ?",
+                params![username_enc, password_enc, notes_enc, entry.id],
+            )?;
+        }
+
+        tx.commit()?;
+        self.encryption_key = Some(new_key);
+        Ok(())
+    }
+
     /// Lock the vault (clear encryption key from memory)
     pub fn lock(&mut self) {
         self.encryption_key = None;
@@ -258,14 +326,17 @@ impl Vault {
     pub fn get_entries_by_url(&self, url: &str) -> Result<Vec<PasswordEntry>, DatabaseError> {
         let key = self.get_key()?;
 
-        // Extract domain from URL for matching
+        // Extract normalized domain from URL for matching
         let domain = extract_domain(url);
+        if domain.is_empty() {
+            return Ok(Vec::new());
+        }
 
         let mut stmt = self.conn.prepare(
             "SELECT id, site_name, site_url, username_encrypted, password_encrypted, 
                     notes_encrypted, created_at, updated_at 
              FROM passwords 
-             WHERE site_url LIKE ?",
+             WHERE LOWER(site_url) LIKE ?",
         )?;
 
         let pattern = format!("%{}%", domain);
@@ -285,6 +356,10 @@ impl Vault {
         let mut result = Vec::new();
         for entry in entries {
             let e = entry?;
+            let entry_domain = extract_domain(&e.site_url);
+            if !domains_match(&domain, &entry_domain) {
+                continue;
+            }
             result.push(PasswordEntry {
                 id: e.id,
                 site_name: e.site_name,
@@ -332,6 +407,7 @@ impl Vault {
 
     /// Delete a password entry
     pub fn delete_entry(&self, id: i64) -> Result<(), DatabaseError> {
+        let _ = self.get_key()?;
         let rows_affected = self.conn.execute("DELETE FROM passwords WHERE id = ?", params![id])?;
 
         if rows_affected == 0 {
@@ -386,28 +462,72 @@ impl Vault {
     }
 }
 
-/// Extract domain from a URL
+/// Extract normalized host/domain from a URL
 fn extract_domain(url: &str) -> String {
-    let url = url.trim().to_lowercase();
-    let url = url
+    let trimmed = url.trim().to_lowercase();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let without_scheme = trimmed
         .strip_prefix("https://")
-        .or_else(|| url.strip_prefix("http://"))
-        .unwrap_or(&url);
-    
-    url.split('/').next().unwrap_or(&url).to_string()
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(&trimmed);
+
+    // Reject non-http schemes like about:, chrome:, javascript:, data:
+    if !trimmed.starts_with("http://")
+        && !trimmed.starts_with("https://")
+        && without_scheme.contains(':')
+        && !without_scheme
+            .split(':')
+            .nth(1)
+            .map(|p| p.chars().take_while(|c| c.is_ascii_digit()).count() > 0)
+            .unwrap_or(false)
+    {
+        return String::new();
+    }
+
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host_only = authority
+        .rsplit('@')
+        .next()
+        .unwrap_or(authority)
+        .split(':')
+        .next()
+        .unwrap_or("");
+
+    host_only.strip_prefix("www.").unwrap_or(host_only).to_string()
+}
+
+/// Match domains strictly on exact host or subdomain boundary
+fn domains_match(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    a == b
+        || a.ends_with(&format!(".{}", b))
+        || b.ends_with(&format!(".{}", a))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+    use std::path::PathBuf;
+
+    fn temp_db_path(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("securevault_{}_{}.db", std::process::id(), name));
+        let _ = fs::remove_file(&path);
+        path
+    }
 
     #[test]
     fn test_vault_lifecycle() {
-        let path = "/tmp/test_vault.db";
-        let _ = fs::remove_file(path);
+        let path = temp_db_path("lifecycle");
 
-        let mut vault = Vault::open(path).unwrap();
+        let mut vault = Vault::open(&path).unwrap();
         assert!(!vault.is_initialized().unwrap());
 
         // Initialize with master password
@@ -426,42 +546,92 @@ mod tests {
         vault.unlock("MyMasterPassword123!").unwrap();
         assert!(vault.is_unlocked());
 
-        fs::remove_file(path).ok();
+        fs::remove_file(&path).ok();
     }
 
     #[test]
-    fn test_password_entries() {
-        let path = "/tmp/test_entries.db";
-        let _ = fs::remove_file(path);
+    fn test_password_entries_and_domain_matching() {
+        let path = temp_db_path("entries");
 
-        let mut vault = Vault::open(path).unwrap();
+        let mut vault = Vault::open(&path).unwrap();
         vault.initialize("master").unwrap();
 
-        // Add entry
+        // Add entries
         let id = vault
             .add_entry(NewPasswordEntry {
                 site_name: "GitHub".to_string(),
-                site_url: "https://github.com".to_string(),
+                site_url: "https://github.com/login".to_string(),
                 username: "user@example.com".to_string(),
                 password: "secret123".to_string(),
                 notes: "My GitHub account".to_string(),
             })
             .unwrap();
 
-        // Retrieve entry
+        vault
+            .add_entry(NewPasswordEntry {
+                site_name: "Spoof".to_string(),
+                site_url: "https://evil-github.com".to_string(),
+                username: "attacker".to_string(),
+                password: "nope".to_string(),
+                notes: "".to_string(),
+            })
+            .unwrap();
+
+        // Retrieve entries
+        let entries = vault.get_all_entries().unwrap();
+        assert_eq!(entries.len(), 2);
+
+        // Domain matching must match exact & subdomain, reject spoofed suffix & empty URL
+        let results = vault.get_entries_by_url("https://gist.github.com/").unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].site_name, "GitHub");
+
+        assert!(vault.get_entries_by_url("").unwrap().is_empty());
+        assert!(vault.get_entries_by_url("about:blank").unwrap().is_empty());
+
+        // Locked vault must reject delete_entry
+        vault.lock();
+        assert!(matches!(vault.delete_entry(id), Err(DatabaseError::VaultLocked)));
+
+        vault.unlock("master").unwrap();
+        vault.delete_entry(id).unwrap();
+        assert_eq!(vault.get_all_entries().unwrap().len(), 1);
+
+        fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn test_change_master_password() {
+        let path = temp_db_path("change_pw");
+
+        let mut vault = Vault::open(&path).unwrap();
+        vault.initialize("OldMaster123!").unwrap();
+        vault
+            .add_entry(NewPasswordEntry {
+                site_name: "Example".to_string(),
+                site_url: "https://example.com".to_string(),
+                username: "alice".to_string(),
+                password: "super-secret-value".to_string(),
+                notes: "note".to_string(),
+            })
+            .unwrap();
+
+        // Wrong current password fails
+        assert!(matches!(
+            vault.change_master_password("WrongOld", "NewMaster456!"),
+            Err(DatabaseError::InvalidPassword)
+        ));
+
+        // Correct current password re-encrypts everything
+        vault.change_master_password("OldMaster123!", "NewMaster456!").unwrap();
+        vault.lock();
+
+        assert!(vault.unlock("OldMaster123!").is_err());
+        vault.unlock("NewMaster456!").unwrap();
         let entries = vault.get_all_entries().unwrap();
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].site_name, "GitHub");
-        assert_eq!(entries[0].password, "secret123");
+        assert_eq!(entries[0].password, "super-secret-value");
 
-        // Search by URL
-        let results = vault.get_entries_by_url("github.com").unwrap();
-        assert_eq!(results.len(), 1);
-
-        // Delete entry
-        vault.delete_entry(id).unwrap();
-        assert!(vault.get_all_entries().unwrap().is_empty());
-
-        fs::remove_file(path).ok();
+        fs::remove_file(&path).ok();
     }
 }

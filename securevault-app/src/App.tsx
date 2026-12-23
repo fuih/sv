@@ -1,5 +1,6 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import "./App.css";
 
 // Types
@@ -119,13 +120,63 @@ function App() {
   const [searchQuery, setSearchQuery] = useState("");
   const [showAddModal, setShowAddModal] = useState(false);
   const [showGeneratorModal, setShowGeneratorModal] = useState(false);
+  const [showChangeMasterModal, setShowChangeMasterModal] = useState(false);
   const [selectedEntry, setSelectedEntry] = useState<PasswordEntry | null>(null);
   const [visiblePasswords, setVisiblePasswords] = useState<Set<number>>(new Set());
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const clipboardTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback((message: string) => {
+    setToast(message);
+    if (toastTimerRef.current) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+    }, 3000);
+  }, []);
 
   // Initialize vault on mount
   useEffect(() => {
     initVault();
+    return () => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      if (clipboardTimerRef.current) window.clearTimeout(clipboardTimerRef.current);
+    };
   }, []);
+
+  // Sync UI when browser extension saves a password or backend auto-locks
+  useEffect(() => {
+    if (!vaultStatus?.unlocked) return;
+
+    let unlisten: (() => void) | null = null;
+    listen("vault-updated", () => {
+      loadPasswords();
+    }).then((fn) => {
+      unlisten = fn;
+    }).catch(() => {});
+
+    const interval = window.setInterval(async () => {
+      try {
+        const res = await invoke<CommandResponse<VaultStatus>>("get_vault_status");
+        if (res.success && res.data && !res.data.unlocked) {
+          setVaultStatus(res.data);
+          setPasswords([]);
+          setVisiblePasswords(new Set());
+          setShowAddModal(false);
+          setShowChangeMasterModal(false);
+        }
+      } catch {
+        // Ignore transient status polling errors
+      }
+    }, 15000);
+
+    return () => {
+      window.clearInterval(interval);
+      if (unlisten) unlisten();
+    };
+  }, [vaultStatus?.unlocked]);
 
   const initVault = async () => {
     try {
@@ -221,11 +272,30 @@ function App() {
     }
   };
 
-  const copyToClipboard = async (text: string) => {
+  const copyToClipboard = async (text: string, isSecret = false) => {
     try {
       await navigator.clipboard.writeText(text);
+      if (isSecret) {
+        showToast("Password copied — clipboard will clear in 30s");
+        if (clipboardTimerRef.current) {
+          window.clearTimeout(clipboardTimerRef.current);
+        }
+        clipboardTimerRef.current = window.setTimeout(async () => {
+          try {
+            const current = await navigator.clipboard.readText();
+            if (current === text) {
+              await navigator.clipboard.writeText("");
+            }
+          } catch {
+            // Clipboard read permission may be unavailable when unfocused
+          }
+        }, 30000);
+      } else {
+        showToast("Copied to clipboard");
+      }
     } catch (err) {
       console.error("Failed to copy:", err);
+      showToast("Failed to copy to clipboard");
     }
   };
 
@@ -402,7 +472,15 @@ function App() {
           </div>
         </nav>
 
-        <div className="sidebar-footer">
+        <div className="sidebar-footer" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+          <button
+            className="btn btn-ghost"
+            onClick={() => setShowChangeMasterModal(true)}
+            style={{ width: '100%' }}
+          >
+            <KeyIcon />
+            <span className="nav-text">Change Master Password</span>
+          </button>
           <button className="btn btn-ghost" onClick={handleLock} style={{ width: '100%' }}>
             <LockIcon />
             <span className="nav-text">Lock Vault</span>
@@ -471,7 +549,7 @@ function App() {
                       <button className="btn btn-icon" onClick={() => togglePasswordVisibility(entry.id)}>
                         {visiblePasswords.has(entry.id) ? <EyeOffIcon /> : <EyeIcon />}
                       </button>
-                      <button className="btn btn-icon" onClick={() => copyToClipboard(entry.password)}>
+                      <button className="btn btn-icon" onClick={() => copyToClipboard(entry.password, true)}>
                         <CopyIcon />
                       </button>
                     </div>
@@ -503,8 +581,25 @@ function App() {
 
       {/* Generator Modal */}
       {showGeneratorModal && (
-        <GeneratorModal onClose={() => setShowGeneratorModal(false)} />
+        <GeneratorModal
+          onClose={() => setShowGeneratorModal(false)}
+          onCopy={(pw) => copyToClipboard(pw, true)}
+        />
       )}
+
+      {/* Change Master Password Modal */}
+      {showChangeMasterModal && (
+        <ChangeMasterPasswordModal
+          onClose={() => setShowChangeMasterModal(false)}
+          onSuccess={() => {
+            setShowChangeMasterModal(false);
+            showToast("Master password updated and vault re-encrypted");
+          }}
+        />
+      )}
+
+      {/* Toast notification */}
+      {toast && <div className="toast-notification fade-in">{toast}</div>}
     </div>
   );
 }
@@ -694,7 +789,13 @@ function AddPasswordModal({
 }
 
 // Password Generator Modal
-function GeneratorModal({ onClose }: { onClose: () => void }) {
+function GeneratorModal({
+  onClose,
+  onCopy,
+}: {
+  onClose: () => void;
+  onCopy: (password: string) => void;
+}) {
   const [password, setPassword] = useState("");
   const [strength, setStrength] = useState("");
   const [entropy, setEntropy] = useState(0);
@@ -740,11 +841,7 @@ function GeneratorModal({ onClose }: { onClose: () => void }) {
   };
 
   const copyToClipboard = async () => {
-    try {
-      await navigator.clipboard.writeText(password);
-    } catch (err) {
-      console.error("Failed to copy:", err);
-    }
+    onCopy(password);
   };
 
   return (
@@ -845,6 +942,119 @@ function GeneratorModal({ onClose }: { onClose: () => void }) {
             <CopyIcon /> Copy Password
           </button>
         </div>
+      </div>
+    </div>
+  );
+}
+
+// Change Master Password Modal
+function ChangeMasterPasswordModal({
+  onClose,
+  onSuccess,
+}: {
+  onClose: () => void;
+  onSuccess: () => void;
+}) {
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+
+    if (newPassword.length < 8) {
+      setError("New master password must be at least 8 characters");
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setError("New passwords do not match");
+      return;
+    }
+
+    try {
+      setLoading(true);
+      const response = await invoke<CommandResponse<boolean>>("change_master_password", {
+        currentPassword,
+        newPassword,
+      });
+      if (response.success) {
+        onSuccess();
+      } else {
+        setError(response.error || "Failed to change master password");
+      }
+    } catch {
+      setError("Failed to change master password");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="modal-overlay" onClick={onClose}>
+      <div className="modal fade-in" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <h3>Change Master Password</h3>
+          <button className="btn btn-icon" onClick={onClose}>
+            <CloseIcon />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit}>
+          <div className="modal-body">
+            {error && <div className="error-message">{error}</div>}
+
+            <div className="form-group">
+              <label className="form-label">Current Master Password</label>
+              <input
+                type="password"
+                className="form-input"
+                placeholder="Enter current master password"
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                required
+                autoFocus
+              />
+            </div>
+
+            <div className="form-group">
+              <label className="form-label">New Master Password</label>
+              <input
+                type="password"
+                className="form-input"
+                placeholder="At least 8 characters"
+                value={newPassword}
+                onChange={(e) => setNewPassword(e.target.value)}
+                required
+                minLength={8}
+              />
+            </div>
+
+            <div className="form-group">
+              <label className="form-label">Confirm New Master Password</label>
+              <input
+                type="password"
+                className="form-input"
+                placeholder="Confirm new master password"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                required
+                minLength={8}
+              />
+            </div>
+          </div>
+
+          <div className="modal-footer">
+            <button type="button" className="btn btn-secondary" onClick={onClose}>
+              Cancel
+            </button>
+            <button type="submit" className="btn btn-primary" disabled={loading}>
+              {loading ? "Re-encrypting..." : "Update Master Password"}
+            </button>
+          </div>
+        </form>
       </div>
     </div>
   );

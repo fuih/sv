@@ -728,3 +728,18 @@ body {
     grid-template-columns: 1fr;
   }
 }
+
+/* =============== TOAST NOTIFICATION =============== */
+.toast-notification {
+  position: fixed;
+  bottom: 24px;
+  right: 24px;
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  border: 1px solid var(--accent-primary);
+  border-radius: var(--border-radius-sm);
+  padding: 12px 18px;
+  font-size: 14px;
+  box-shadow: var(--shadow-lg);
+  z-index: 2000;
+}
