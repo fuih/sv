@@ -335,12 +335,10 @@ impl Vault {
         let mut stmt = self.conn.prepare(
             "SELECT id, site_name, site_url, username_encrypted, password_encrypted, 
                     notes_encrypted, created_at, updated_at 
-             FROM passwords 
-             WHERE LOWER(site_url) LIKE ?",
+             FROM passwords",
         )?;
 
-        let pattern = format!("%{}%", domain);
-        let entries = stmt.query_map([pattern], |row| {
+        let entries = stmt.query_map([], |row| {
             Ok(EncryptedEntry {
                 id: row.get(0)?,
                 site_name: row.get(1)?,
