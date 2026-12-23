@@ -1,8 +1,9 @@
 //! Password generator for SecureVault
 //! Generates cryptographically secure passwords with configurable complexity
 
-use rand::{seq::SliceRandom, rngs::OsRng};
+use rand::{rngs::OsRng, seq::SliceRandom};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 /// Character sets for password generation
 const LOWERCASE: &[u8] = b"abcdefghijklmnopqrstuvwxyz";
@@ -14,7 +15,7 @@ const AMBIGUOUS: &[u8] = b"0O1lI";
 /// Password generation options
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PasswordOptions {
-    /// Password length (16-128)
+    /// Password length (8-128)
     pub length: usize,
     /// Include lowercase letters
     pub lowercase: bool,
@@ -64,24 +65,36 @@ pub enum PasswordStrength {
     VeryStrong,
 }
 
-/// Calculate password entropy in bits
+/// Calculate password entropy in bits, accounting for UTF-8 character count and repetition
 pub fn calculate_entropy(password: &str) -> f64 {
+    let char_count = password.chars().count();
+    if char_count == 0 {
+        return 0.0;
+    }
+
     let mut charset_size = 0usize;
     let mut has_lower = false;
     let mut has_upper = false;
     let mut has_digit = false;
     let mut has_special = false;
+    let mut unique_chars = HashSet::new();
 
     for c in password.chars() {
+        unique_chars.insert(c);
         if c.is_ascii_lowercase() {
             has_lower = true;
         } else if c.is_ascii_uppercase() {
             has_upper = true;
         } else if c.is_ascii_digit() {
             has_digit = true;
-        } else {
+        } else if !c.is_whitespace() {
             has_special = true;
         }
+    }
+
+    // Repeated single character has zero practical entropy
+    if unique_chars.len() <= 1 {
+        return 0.0;
     }
 
     if has_lower {
@@ -101,13 +114,17 @@ pub fn calculate_entropy(password: &str) -> f64 {
         return 0.0;
     }
 
-    password.len() as f64 * (charset_size as f64).log2()
+    let raw_entropy = char_count as f64 * (charset_size as f64).log2();
+    let expected_unique = (char_count as f64).min(16.0);
+    let diversity_factor = (unique_chars.len() as f64 / expected_unique).min(1.0);
+
+    raw_entropy * diversity_factor
 }
 
 /// Evaluate password strength based on entropy
 pub fn evaluate_strength(password: &str) -> PasswordStrength {
     let entropy = calculate_entropy(password);
-    
+
     if entropy < 40.0 {
         PasswordStrength::Weak
     } else if entropy < 60.0 {
@@ -120,12 +137,9 @@ pub fn evaluate_strength(password: &str) -> PasswordStrength {
 }
 
 /// Generate a cryptographically secure password
-/// 
-/// # Panics
-/// Panics if no character types are enabled
 pub fn generate_password(options: &PasswordOptions) -> String {
     let length = options.length.clamp(8, 128);
-    
+
     // Build character pool
     let mut pool: Vec<u8> = Vec::new();
     let mut required: Vec<u8> = Vec::new();
@@ -183,7 +197,7 @@ pub fn generate_password(options: &PasswordOptions) -> String {
     // Generate password
     let remaining_length = length.saturating_sub(required.len());
     let mut password: Vec<u8> = required;
-    
+
     for _ in 0..remaining_length {
         if let Some(&c) = pool.choose(&mut OsRng) {
             password.push(c);
@@ -193,7 +207,8 @@ pub fn generate_password(options: &PasswordOptions) -> String {
     // Shuffle to randomize positions of required characters
     password.shuffle(&mut OsRng);
 
-    String::from_utf8(password).unwrap_or_else(|_| "ERROR".to_string())
+    // All character pools are strictly ASCII bytes, so UTF-8 conversion is infallible
+    String::from_utf8(password).expect("ASCII password pool must produce valid UTF-8")
 }
 
 #[cfg(test)]
@@ -204,7 +219,7 @@ mod tests {
     fn test_default_password() {
         let options = PasswordOptions::default();
         let password = generate_password(&options);
-        
+
         assert_eq!(password.len(), 24);
         assert!(password.chars().any(|c| c.is_ascii_lowercase()));
         assert!(password.chars().any(|c| c.is_ascii_uppercase()));
@@ -215,7 +230,7 @@ mod tests {
     fn test_max_security_password() {
         let options = PasswordOptions::max_security();
         let password = generate_password(&options);
-        
+
         assert_eq!(password.len(), 32);
         let strength = evaluate_strength(&password);
         assert_eq!(strength, PasswordStrength::VeryStrong);
@@ -225,8 +240,7 @@ mod tests {
     fn test_password_uniqueness() {
         let options = PasswordOptions::default();
         let passwords: Vec<String> = (0..100).map(|_| generate_password(&options)).collect();
-        
-        // All passwords should be unique
+
         let mut unique = passwords.clone();
         unique.sort();
         unique.dedup();
@@ -243,7 +257,7 @@ mod tests {
             special: false,
             exclude_ambiguous: true,
         };
-        
+
         let password = generate_password(&options);
         assert!(!password.contains('0'));
         assert!(!password.contains('O'));
@@ -254,12 +268,17 @@ mod tests {
 
     #[test]
     fn test_entropy_calculation() {
-        // All lowercase, 8 chars = 8 * log2(26) ≈ 37.6 bits
+        // All lowercase, 8 unique chars = 8 * log2(26) ≈ 37.6 bits
         let entropy = calculate_entropy("abcdefgh");
         assert!(entropy > 37.0 && entropy < 38.0);
-        
+
         // Mixed case + digits + special, 16 chars = high entropy
         let entropy = calculate_entropy("Abc123!@#XyzQwe!");
         assert!(entropy > 90.0);
+
+        // Repeated characters must score Weak / 0 bits
+        assert_eq!(calculate_entropy("11111111111111111111"), 0.0);
+        assert_eq!(evaluate_strength("11111111111111111111"), PasswordStrength::Weak);
+        assert_eq!(evaluate_strength("abababababababab"), PasswordStrength::Weak);
     }
 }

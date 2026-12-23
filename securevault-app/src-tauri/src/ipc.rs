@@ -4,11 +4,14 @@
 //! - Desktop app binds strictly to `127.0.0.1:0` (OS-assigned ephemeral port).
 //! - A 256-bit random session token (`OsRng`) is written to `<data_dir>/ipc.json`
 //!   with owner-only (`0600`) permissions on Unix.
-//! - Every request from `securevault-native-host` must present the session token.
-//! - Master keys never leave the desktop app process; the vault must be unlocked
-//!   in the desktop app before credentials can be accessed or added.
+//! - Concurrency is bounded (`MAX_CONCURRENT_CONNECTIONS`) to prevent local thread-exhaustion DoS.
+//! - Repeated failed token attempts are throttled.
+//! - Bulk listing returns summaries WITHOUT plaintext passwords; individual secrets are
+//!   fetched on-demand via `get_password_secret` only after a trusted user action.
 
 use crate::commands;
+use once_cell::sync::Lazy;
+use parking_lot::Mutex;
 use rand::{rngs::OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -16,12 +19,27 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 /// Maximum allowed Native Messaging / IPC payload size (1 MiB, per Chrome spec).
 pub const MAX_MESSAGE_BYTES: usize = 1024 * 1024;
+
+/// Maximum concurrent local IPC worker threads (prevents local thread-exhaustion DoS).
+const MAX_CONCURRENT_CONNECTIONS: usize = 16;
+
+static CONSECUTIVE_AUTH_FAILURES: Lazy<Mutex<u32>> = Lazy::new(|| Mutex::new(0));
+
+/// RAII guard that decrements the active IPC connection counter on drop.
+struct ConnectionGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// Connection info written by the desktop app for the native messaging host.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,12 +135,23 @@ pub fn start_ipc_server_with_path(
 
     write_ipc_config(config_path, &config)?;
 
+    let active_connections = Arc::new(AtomicUsize::new(0));
+
     thread::spawn(move || {
         for stream_res in listener.incoming() {
             if let Ok(stream) = stream_res {
+                let prev = active_connections.fetch_add(1, Ordering::SeqCst);
+                if prev >= MAX_CONCURRENT_CONNECTIONS {
+                    active_connections.fetch_sub(1, Ordering::SeqCst);
+                    drop(stream);
+                    continue;
+                }
+
+                let guard = ConnectionGuard(Arc::clone(&active_connections));
                 let expected_token = token.clone();
                 let on_change = Arc::clone(&on_vault_changed);
                 thread::spawn(move || {
+                    let _guard = guard;
                     handle_client(stream, &expected_token, &on_change);
                 });
             }
@@ -173,12 +202,17 @@ fn process_ipc_request(
 ) -> Value {
     let req_id = req.get("id").cloned();
 
-    let provided_token = req
-        .get("token")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let provided_token = req.get("token").and_then(|v| v.as_str()).unwrap_or("");
 
     if !constant_time_eq(provided_token.as_bytes(), expected_token.as_bytes()) {
+        let failures = {
+            let mut count = CONSECUTIVE_AUTH_FAILURES.lock();
+            *count = count.saturating_add(1);
+            *count
+        };
+        if failures >= 5 {
+            thread::sleep(Duration::from_secs(2));
+        }
         return with_id(
             req_id,
             json!({
@@ -188,21 +222,40 @@ fn process_ipc_request(
         );
     }
 
+    *CONSECUTIVE_AUTH_FAILURES.lock() = 0;
+
     let action = req.get("action").and_then(|v| v.as_str()).unwrap_or("");
 
     let body = match action {
         "ping" | "status" => {
             let status = commands::get_vault_status();
-            serde_json::to_value(status).unwrap_or_else(|_| json!({ "success": false, "error": "Serialization error" }))
+            serde_json::to_value(status)
+                .unwrap_or_else(|_| json!({ "success": false, "error": "Serialization error" }))
         }
-        "get_passwords" => {
-            let res = commands::get_passwords();
-            serde_json::to_value(res).unwrap_or_else(|_| json!({ "success": false, "error": "Serialization error" }))
+        "get_password_summaries" | "get_passwords" => {
+            let res = commands::get_password_summaries_ipc();
+            serde_json::to_value(res)
+                .unwrap_or_else(|_| json!({ "success": false, "error": "Serialization error" }))
         }
-        "get_passwords_for_url" => {
+        "get_password_summaries_for_url" | "get_passwords_for_url" => {
             let url = req.get("url").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let res = commands::get_passwords_for_url(url);
-            serde_json::to_value(res).unwrap_or_else(|_| json!({ "success": false, "error": "Serialization error" }))
+            let res = commands::get_password_summaries_for_url(url);
+            serde_json::to_value(res)
+                .unwrap_or_else(|_| json!({ "success": false, "error": "Serialization error" }))
+        }
+        "get_password_secret" => {
+            match req.get("id_entry").or_else(|| req.get("entry_id")).and_then(|v| v.as_i64()) {
+                Some(entry_id) => {
+                    let res = commands::get_password_secret(entry_id);
+                    serde_json::to_value(res).unwrap_or_else(|_| {
+                        json!({ "success": false, "error": "Serialization error" })
+                    })
+                }
+                None => json!({
+                    "success": false,
+                    "error": "entry_id is required"
+                }),
+            }
         }
         "add_password" => {
             let site_name = req.get("site_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -221,7 +274,9 @@ fn process_ipc_request(
                 if res.success {
                     on_vault_changed();
                 }
-                serde_json::to_value(res).unwrap_or_else(|_| json!({ "success": false, "error": "Serialization error" }))
+                serde_json::to_value(res).unwrap_or_else(|_| {
+                    json!({ "success": false, "error": "Serialization error" })
+                })
             }
         }
         "generate_password" => {
@@ -240,7 +295,8 @@ fn process_ipc_request(
                 special,
                 exclude_ambiguous,
             );
-            serde_json::to_value(res).unwrap_or_else(|_| json!({ "success": false, "error": "Serialization error" }))
+            serde_json::to_value(res)
+                .unwrap_or_else(|_| json!({ "success": false, "error": "Serialization error" }))
         }
         _ => json!({
             "success": false,
@@ -418,7 +474,6 @@ mod tests {
         let decoded = read_native_message(&mut cursor).unwrap().unwrap();
         assert_eq!(decoded, msg);
 
-        // Next read returns clean EOF (None)
         assert!(read_native_message(&mut cursor).unwrap().is_none());
     }
 
@@ -429,7 +484,6 @@ mod tests {
 
         let cfg = start_ipc_server_with_path(&cfg_path, Arc::new(|| {})).unwrap();
 
-        // Authorized request via forwarder
         let resp = forward_to_desktop_with_path(
             &json!({ "id": 7, "action": "generate_password", "length": 20 }),
             &cfg_path,
@@ -438,7 +492,6 @@ mod tests {
         assert_eq!(resp["success"], true);
         assert_eq!(resp["data"]["password"].as_str().unwrap().len(), 20);
 
-        // Unauthorized request with bad token must be rejected
         let mut stream = TcpStream::connect(format!("127.0.0.1:{}", cfg.port)).unwrap();
         stream
             .write_all(b"{\"id\":9,\"token\":\"wrong\",\"action\":\"status\"}\n")

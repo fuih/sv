@@ -1,6 +1,9 @@
 /**
  * SecureVault - Background Service Worker (Manifest V3)
- * Handles native messaging with the SecureVault native host / desktop app
+ * Security hardened:
+ * - Validates sender.url (never trusts content-script-supplied URLs)
+ * - Blocks autofill on insecure HTTP pages (except localhost / 127.0.0.1)
+ * - Returns metadata summaries for listings; fetches single secrets only on-demand
  */
 
 const NATIVE_HOST_NAME = "com.securevault.app";
@@ -10,6 +13,28 @@ let nativePort = null;
 let isConnected = false;
 let pendingRequests = new Map();
 let requestId = 0;
+
+/**
+ * Only permit credential lookup/autofill on HTTPS or local loopback origins
+ */
+function isSecureAutofillUrl(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== "string") return false;
+    try {
+        const parsed = new URL(rawUrl);
+        if (parsed.protocol === "https:") return true;
+        if (
+            parsed.protocol === "http:" &&
+            (parsed.hostname === "localhost" ||
+                parsed.hostname === "127.0.0.1" ||
+                parsed.hostname === "[::1]")
+        ) {
+            return true;
+        }
+        return false;
+    } catch {
+        return false;
+    }
+}
 
 /**
  * Update extension action badge based on connection/unlock status
@@ -50,7 +75,6 @@ function connectToNativeHost() {
             nativePort = null;
             updateBadge(false, false);
 
-            // Reject all pending requests
             pendingRequests.forEach((resolve) => {
                 resolve({ success: false, error: errMsg });
             });
@@ -87,7 +111,6 @@ function sendNativeMessage(action, data = {}) {
 
         pendingRequests.set(id, resolve);
 
-        // Timeout after 10 seconds
         setTimeout(() => {
             if (pendingRequests.has(id)) {
                 pendingRequests.delete(id);
@@ -144,19 +167,77 @@ async function probeDesktopStatus() {
  * Handle messages from content scripts and popup
  */
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+    if (sender.id !== chrome.runtime.id) {
+        sendResponse({ success: false, error: "Untrusted sender" });
+        return false;
+    }
+
     (async () => {
         switch (request.action) {
             case "getPasswords": {
-                const passwords = await sendNativeMessage("get_passwords_for_url", {
-                    url: request.url,
+                // Strictly derive URL from browser-verified sender frame, never request.url
+                const verifiedUrl = sender.url || (sender.tab && sender.tab.url) || "";
+                if (!isSecureAutofillUrl(verifiedUrl)) {
+                    sendResponse({
+                        success: false,
+                        error: "Autofill disabled on insecure HTTP pages",
+                    });
+                    return;
+                }
+                const summaries = await sendNativeMessage("get_password_summaries_for_url", {
+                    url: verifiedUrl,
                 });
-                sendResponse(passwords);
+                sendResponse(summaries);
                 break;
             }
 
             case "getAllPasswords": {
-                const allPasswords = await sendNativeMessage("get_passwords");
-                sendResponse(allPasswords);
+                // Only allowed from extension popup (no content-script tab sender)
+                if (sender.tab) {
+                    sendResponse({ success: false, error: "Unauthorized request" });
+                    return;
+                }
+                const allSummaries = await sendNativeMessage("get_password_summaries");
+                sendResponse(allSummaries);
+                break;
+            }
+
+            case "getPasswordSecret": {
+                const entryId = Number(request.entryId);
+                if (!Number.isInteger(entryId) || entryId <= 0) {
+                    sendResponse({ success: false, error: "Invalid entry ID" });
+                    return;
+                }
+                // If requested from a page content script, verify the frame's URL matches the entry
+                if (sender.tab) {
+                    const verifiedUrl = sender.url || sender.tab.url || "";
+                    if (!isSecureAutofillUrl(verifiedUrl)) {
+                        sendResponse({
+                            success: false,
+                            error: "Refusing to release credential on insecure HTTP page",
+                        });
+                        return;
+                    }
+                    const allowed = await sendNativeMessage("get_password_summaries_for_url", {
+                        url: verifiedUrl,
+                    });
+                    const matchesOrigin =
+                        allowed &&
+                        allowed.success &&
+                        Array.isArray(allowed.data) &&
+                        allowed.data.some((e) => e.id === entryId);
+                    if (!matchesOrigin) {
+                        sendResponse({
+                            success: false,
+                            error: "Credential does not match current page origin",
+                        });
+                        return;
+                    }
+                }
+                const secret = await sendNativeMessage("get_password_secret", {
+                    entry_id: entryId,
+                });
+                sendResponse(secret);
                 break;
             }
 
@@ -174,9 +255,18 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             }
 
             case "savePassword": {
+                const verifiedUrl = sender.url || (sender.tab && sender.tab.url) || "";
+                if (sender.tab && !isSecureAutofillUrl(verifiedUrl)) {
+                    sendResponse({
+                        success: false,
+                        error: "Refusing to save password from insecure HTTP page",
+                    });
+                    return;
+                }
+                const originUrl = sender.tab ? new URL(verifiedUrl).origin : request.siteUrl;
                 const saved = await sendNativeMessage("add_password", {
                     site_name: request.siteName,
-                    site_url: request.siteUrl,
+                    site_url: originUrl,
                     username: request.username,
                     password: request.password,
                     notes: "",

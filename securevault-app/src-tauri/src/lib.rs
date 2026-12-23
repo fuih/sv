@@ -2,7 +2,7 @@
 //!
 //! This crate provides the Rust backend for SecureVault,
 //! handling encryption, database operations, password generation,
-//! and local IPC for the browser autofill extension.
+//! encrypted backups, and local IPC for the browser autofill extension.
 
 pub mod commands;
 pub mod crypto;
@@ -41,13 +41,17 @@ pub fn run() {
             unlock_vault,
             lock_vault,
             change_master_password,
-            // Password entries
-            get_passwords,
+            // Password entries (on-demand secrets)
+            get_password_summaries,
+            get_password_summaries_for_url,
+            get_password_secret,
             search_passwords,
-            get_passwords_for_url,
             add_password,
             update_password,
             delete_password,
+            // Encrypted backup & restore
+            export_vault_backup,
+            import_vault_backup,
             // Password generation
             generate_password,
             check_password_strength,

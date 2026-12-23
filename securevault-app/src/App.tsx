@@ -9,15 +9,23 @@ interface VaultStatus {
   unlocked: boolean;
 }
 
-interface PasswordEntry {
+interface PasswordEntrySummary {
   id: number;
   site_name: string;
   site_url: string;
   username: string;
-  password: string;
   notes: string;
   created_at: string;
   updated_at: string;
+}
+
+interface EditablePasswordEntry extends PasswordEntrySummary {
+  password: string;
+}
+
+interface VaultSummariesResponse {
+  entries: PasswordEntrySummary[];
+  corrupted_count: number;
 }
 
 interface GeneratedPassword {
@@ -32,7 +40,7 @@ interface CommandResponse<T> {
   error?: string;
 }
 
-// Icons as SVG components
+// Icons
 const ShieldIcon = () => (
   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
     <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
@@ -108,6 +116,64 @@ const KeyIcon = () => (
   </svg>
 );
 
+const BackupIcon = () => (
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" width="18" height="18">
+    <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4" />
+    <polyline points="7 10 12 15 17 10" />
+    <line x1="12" y1="15" x2="12" y2="3" />
+  </svg>
+);
+
+function getStrengthClass(s: string) {
+  switch (s) {
+    case "Weak":
+      return "weak";
+    case "Fair":
+      return "fair";
+    case "Strong":
+      return "strong";
+    case "VeryStrong":
+      return "very-strong";
+    default:
+      return "weak";
+  }
+}
+
+function StrengthMeter({ password }: { password: string }) {
+  const [info, setInfo] = useState<{ strength: string; entropy: number } | null>(null);
+
+  useEffect(() => {
+    if (!password) {
+      setInfo(null);
+      return;
+    }
+    let cancelled = false;
+    invoke<CommandResponse<GeneratedPassword>>("check_password_strength", { password })
+      .then((res) => {
+        if (!cancelled && res.success && res.data) {
+          setInfo({ strength: res.data.strength, entropy: res.data.entropy });
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [password]);
+
+  if (!info) return null;
+
+  return (
+    <div className="strength-indicator" style={{ marginTop: "8px" }}>
+      <div className="strength-bar">
+        <div className={`strength-fill ${getStrengthClass(info.strength)}`}></div>
+      </div>
+      <div className="strength-text">
+        Strength: {info.strength} • {info.entropy.toFixed(1)} bits
+      </div>
+    </div>
+  );
+}
+
 // App component
 function App() {
   const [vaultStatus, setVaultStatus] = useState<VaultStatus | null>(null);
@@ -116,16 +182,21 @@ function App() {
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
-  const [passwords, setPasswords] = useState<PasswordEntry[]>([]);
+  const [entries, setEntries] = useState<PasswordEntrySummary[]>([]);
+  const [corruptedCount, setCorruptedCount] = useState(0);
+  const [revealedSecrets, setRevealedSecrets] = useState<Record<number, string>>({});
   const [searchQuery, setSearchQuery] = useState("");
   const [showAddModal, setShowAddModal] = useState(false);
   const [showGeneratorModal, setShowGeneratorModal] = useState(false);
   const [showChangeMasterModal, setShowChangeMasterModal] = useState(false);
-  const [selectedEntry, setSelectedEntry] = useState<PasswordEntry | null>(null);
-  const [visiblePasswords, setVisiblePasswords] = useState<Set<number>>(new Set());
+  const [showBackupModal, setShowBackupModal] = useState(false);
+  const [selectedEntry, setSelectedEntry] = useState<EditablePasswordEntry | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<PasswordEntrySummary | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+
   const toastTimerRef = useRef<number | null>(null);
   const clipboardTimerRef = useRef<number | null>(null);
+  const revealTimersRef = useRef<Record<number, number>>({});
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -137,35 +208,102 @@ function App() {
     }, 3000);
   }, []);
 
-  // Initialize vault on mount
+  const clearPendingClipboard = useCallback(async (expectedSecret?: string) => {
+    if (clipboardTimerRef.current) {
+      window.clearTimeout(clipboardTimerRef.current);
+      clipboardTimerRef.current = null;
+    }
+    try {
+      if (expectedSecret !== undefined) {
+        try {
+          const current = await navigator.clipboard.readText();
+          if (current !== expectedSecret) return;
+        } catch {
+          // If unfocused readText() is blocked, clear unconditionally for safety
+        }
+      }
+      await navigator.clipboard.writeText("");
+    } catch {
+      // Clipboard write unavailable
+    }
+  }, []);
+
+  const clearSensitiveUiState = useCallback(() => {
+    setEntries([]);
+    setCorruptedCount(0);
+    setRevealedSecrets({});
+    setSelectedEntry(null);
+    setPendingDelete(null);
+    setMasterPassword("");
+    setConfirmPassword("");
+    setShowAddModal(false);
+    setShowChangeMasterModal(false);
+    setShowBackupModal(false);
+    Object.values(revealTimersRef.current).forEach((t) => window.clearTimeout(t));
+    revealTimersRef.current = {};
+    if (clipboardTimerRef.current) {
+      clearPendingClipboard();
+    }
+  }, [clearPendingClipboard]);
+
+  const loadSummaries = useCallback(async () => {
+    try {
+      const response = await invoke<CommandResponse<VaultSummariesResponse>>(
+        "get_password_summaries"
+      );
+      if (response.success && response.data) {
+        setEntries(response.data.entries);
+        setCorruptedCount(response.data.corrupted_count);
+      }
+    } catch (err) {
+      console.error("Failed to load password summaries:", err);
+    }
+  }, []);
+
+  const initVault = useCallback(async () => {
+    try {
+      const response = await invoke<CommandResponse<VaultStatus>>("init_vault");
+      if (response.success && response.data) {
+        setVaultStatus(response.data);
+        if (response.data.unlocked) {
+          await loadSummaries();
+        }
+      }
+    } catch {
+      setError("Failed to initialize vault");
+    } finally {
+      setLoading(false);
+    }
+  }, [loadSummaries]);
+
   useEffect(() => {
     initVault();
     return () => {
       if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
       if (clipboardTimerRef.current) window.clearTimeout(clipboardTimerRef.current);
+      Object.values(revealTimersRef.current).forEach((t) => window.clearTimeout(t));
     };
-  }, []);
+  }, [initVault]);
 
-  // Sync UI when browser extension saves a password or backend auto-locks
+  // Sync UI when browser extension adds an entry or backend auto-locks
   useEffect(() => {
     if (!vaultStatus?.unlocked) return;
 
     let unlisten: (() => void) | null = null;
     listen("vault-updated", () => {
-      loadPasswords();
-    }).then((fn) => {
-      unlisten = fn;
-    }).catch(() => {});
+      loadSummaries();
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
 
     const interval = window.setInterval(async () => {
       try {
         const res = await invoke<CommandResponse<VaultStatus>>("get_vault_status");
         if (res.success && res.data && !res.data.unlocked) {
           setVaultStatus(res.data);
-          setPasswords([]);
-          setVisiblePasswords(new Set());
-          setShowAddModal(false);
-          setShowChangeMasterModal(false);
+          clearSensitiveUiState();
         }
       } catch {
         // Ignore transient status polling errors
@@ -176,34 +314,7 @@ function App() {
       window.clearInterval(interval);
       if (unlisten) unlisten();
     };
-  }, [vaultStatus?.unlocked]);
-
-  const initVault = async () => {
-    try {
-      const response = await invoke<CommandResponse<VaultStatus>>("init_vault");
-      if (response.success && response.data) {
-        setVaultStatus(response.data);
-        if (response.data.unlocked) {
-          await loadPasswords();
-        }
-      }
-    } catch (err) {
-      setError("Failed to initialize vault");
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  const loadPasswords = async () => {
-    try {
-      const response = await invoke<CommandResponse<PasswordEntry[]>>("get_passwords");
-      if (response.success && response.data) {
-        setPasswords(response.data);
-      }
-    } catch (err) {
-      console.error("Failed to load passwords:", err);
-    }
-  };
+  }, [vaultStatus?.unlocked, loadSummaries, clearSensitiveUiState]);
 
   const handleSetup = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -231,7 +342,7 @@ function App() {
       } else {
         setError(response.error || "Setup failed");
       }
-    } catch (err) {
+    } catch {
       setError("Failed to setup vault");
     } finally {
       setLoading(false);
@@ -250,11 +361,13 @@ function App() {
       if (response.success) {
         setVaultStatus({ initialized: true, unlocked: true });
         setMasterPassword("");
-        await loadPasswords();
+        await loadSummaries();
       } else {
+        setMasterPassword("");
         setError(response.error || "Invalid password");
       }
-    } catch (err) {
+    } catch {
+      setMasterPassword("");
       setError("Failed to unlock vault");
     } finally {
       setLoading(false);
@@ -265,8 +378,7 @@ function App() {
     try {
       await invoke("lock_vault");
       setVaultStatus({ initialized: true, unlocked: false });
-      setPasswords([]);
-      setVisiblePasswords(new Set());
+      clearSensitiveUiState();
     } catch (err) {
       console.error("Failed to lock vault:", err);
     }
@@ -276,19 +388,12 @@ function App() {
     try {
       await navigator.clipboard.writeText(text);
       if (isSecret) {
-        showToast("Password copied — clipboard will clear in 30s");
+        showToast("Password copied — clipboard clears in 30s");
         if (clipboardTimerRef.current) {
           window.clearTimeout(clipboardTimerRef.current);
         }
-        clipboardTimerRef.current = window.setTimeout(async () => {
-          try {
-            const current = await navigator.clipboard.readText();
-            if (current === text) {
-              await navigator.clipboard.writeText("");
-            }
-          } catch {
-            // Clipboard read permission may be unavailable when unfocused
-          }
+        clipboardTimerRef.current = window.setTimeout(() => {
+          clearPendingClipboard(text);
         }, 30000);
       } else {
         showToast("Copied to clipboard");
@@ -299,32 +404,87 @@ function App() {
     }
   };
 
-  const togglePasswordVisibility = (id: number) => {
-    setVisiblePasswords(prev => {
-      const newSet = new Set(prev);
-      if (newSet.has(id)) {
-        newSet.delete(id);
-      } else {
-        newSet.add(id);
-      }
-      return newSet;
-    });
-  };
-
-  const handleDeletePassword = async (id: number) => {
-    if (!confirm("Are you sure you want to delete this password?")) return;
-
+  const copyEntryPassword = async (id: number) => {
     try {
-      const response = await invoke<CommandResponse<boolean>>("delete_password", { id });
-      if (response.success) {
-        await loadPasswords();
+      const res = await invoke<CommandResponse<string>>("get_password_secret", { id });
+      if (res.success && typeof res.data === "string") {
+        await copyToClipboard(res.data, true);
+      } else {
+        showToast(res.error || "Could not decrypt password");
       }
-    } catch (err) {
-      console.error("Failed to delete password:", err);
+    } catch {
+      showToast("Could not decrypt password");
     }
   };
 
-  const filteredPasswords = passwords.filter(
+  const togglePasswordVisibility = async (id: number) => {
+    if (revealedSecrets[id] !== undefined) {
+      if (revealTimersRef.current[id]) {
+        window.clearTimeout(revealTimersRef.current[id]);
+        delete revealTimersRef.current[id];
+      }
+      setRevealedSecrets((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      return;
+    }
+
+    try {
+      const res = await invoke<CommandResponse<string>>("get_password_secret", { id });
+      if (res.success && typeof res.data === "string") {
+        const secret = res.data;
+        setRevealedSecrets((prev) => ({ ...prev, [id]: secret }));
+        // Auto-hide revealed secret after 30 seconds
+        revealTimersRef.current[id] = window.setTimeout(() => {
+          setRevealedSecrets((prev) => {
+            const next = { ...prev };
+            delete next[id];
+            return next;
+          });
+          delete revealTimersRef.current[id];
+        }, 30000);
+      } else {
+        showToast(res.error || "Could not reveal password");
+      }
+    } catch {
+      showToast("Could not reveal password");
+    }
+  };
+
+  const openEditModal = async (entry: PasswordEntrySummary) => {
+    try {
+      const res = await invoke<CommandResponse<string>>("get_password_secret", { id: entry.id });
+      if (res.success && typeof res.data === "string") {
+        setSelectedEntry({ ...entry, password: res.data });
+        setShowAddModal(true);
+      } else {
+        showToast(res.error || "Could not load password for editing");
+      }
+    } catch {
+      showToast("Could not load password for editing");
+    }
+  };
+
+  const confirmDeletePassword = async () => {
+    if (!pendingDelete) return;
+    const id = pendingDelete.id;
+    try {
+      const response = await invoke<CommandResponse<boolean>>("delete_password", { id });
+      if (response.success) {
+        setPendingDelete(null);
+        showToast("Password deleted");
+        await loadSummaries();
+      } else {
+        showToast(response.error || "Failed to delete password");
+      }
+    } catch {
+      showToast("Failed to delete password");
+    }
+  };
+
+  const filteredEntries = entries.filter(
     (p) =>
       p.site_name.toLowerCase().includes(searchQuery.toLowerCase()) ||
       p.site_url.toLowerCase().includes(searchQuery.toLowerCase()) ||
@@ -352,7 +512,7 @@ function App() {
             <h1>SecureVault</h1>
           </div>
           <p className="auth-subtitle">
-            Create a master password to protect your vault
+            Create a strong master password to protect your vault
           </p>
 
           {error && <div className="error-message">{error}</div>}
@@ -364,7 +524,7 @@ function App() {
                 <input
                   type={showPassword ? "text" : "password"}
                   className="form-input"
-                  placeholder="Enter master password"
+                  placeholder="Enter strong master password"
                   value={masterPassword}
                   onChange={(e) => setMasterPassword(e.target.value)}
                   required
@@ -377,6 +537,7 @@ function App() {
                   {showPassword ? <EyeOffIcon /> : <EyeIcon />}
                 </button>
               </div>
+              <StrengthMeter password={masterPassword} />
             </div>
 
             <div className="form-group">
@@ -448,7 +609,6 @@ function App() {
   // Main vault view
   return (
     <div className="app-layout">
-      {/* Sidebar */}
       <aside className="sidebar">
         <div className="sidebar-header">
           <span className="sidebar-logo">🔐 SecureVault</span>
@@ -468,27 +628,34 @@ function App() {
         <nav className="sidebar-nav">
           <div className="nav-item active">
             <KeyIcon />
-            <span className="nav-text">All Passwords</span>
+            <span className="nav-text">All Passwords ({entries.length})</span>
           </div>
         </nav>
 
-        <div className="sidebar-footer" style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
+        <div className="sidebar-footer" style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
+          <button
+            className="btn btn-ghost"
+            onClick={() => setShowBackupModal(true)}
+            style={{ width: "100%" }}
+          >
+            <BackupIcon />
+            <span className="nav-text">Backup / Restore</span>
+          </button>
           <button
             className="btn btn-ghost"
             onClick={() => setShowChangeMasterModal(true)}
-            style={{ width: '100%' }}
+            style={{ width: "100%" }}
           >
             <KeyIcon />
             <span className="nav-text">Change Master Password</span>
           </button>
-          <button className="btn btn-ghost" onClick={handleLock} style={{ width: '100%' }}>
+          <button className="btn btn-ghost" onClick={handleLock} style={{ width: "100%" }}>
             <LockIcon />
             <span className="nav-text">Lock Vault</span>
           </button>
         </div>
       </aside>
 
-      {/* Main content */}
       <main className="main-content">
         <header className="header">
           <h2>All Passwords</h2>
@@ -496,30 +663,49 @@ function App() {
             <button className="btn btn-secondary" onClick={() => setShowGeneratorModal(true)}>
               <RefreshIcon /> Generate
             </button>
-            <button className="btn btn-primary" onClick={() => { setSelectedEntry(null); setShowAddModal(true); }}>
+            <button
+              className="btn btn-primary"
+              onClick={() => {
+                setSelectedEntry(null);
+                setShowAddModal(true);
+              }}
+            >
               <PlusIcon /> Add Password
             </button>
           </div>
         </header>
 
-        {filteredPasswords.length === 0 ? (
+        {corruptedCount > 0 && (
+          <div className="error-message" style={{ marginBottom: "16px" }}>
+            Warning: {corruptedCount} vault {corruptedCount === 1 ? "entry" : "entries"} failed
+            integrity verification and were skipped. Your remaining entries are intact.
+          </div>
+        )}
+
+        {filteredEntries.length === 0 ? (
           <div className="empty-state">
             <div className="empty-icon">🔑</div>
             <h3 className="empty-title">No passwords yet</h3>
             <p className="empty-description">
               Add your first password to start building your secure vault
             </p>
-            <button className="btn btn-primary" onClick={() => setShowAddModal(true)}>
+            <button
+              className="btn btn-primary"
+              onClick={() => {
+                setSelectedEntry(null);
+                setShowAddModal(true);
+              }}
+            >
               <PlusIcon /> Add Password
             </button>
           </div>
         ) : (
           <div className="password-grid">
-            {filteredPasswords.map((entry) => (
+            {filteredEntries.map((entry) => (
               <div key={entry.id} className="password-card fade-in">
                 <div className="card-header">
                   <div className="card-icon">
-                    {entry.site_name.charAt(0).toUpperCase()}
+                    {(entry.site_name || "?").charAt(0).toUpperCase()}
                   </div>
                   <div>
                     <div className="card-title">{entry.site_name}</div>
@@ -533,7 +719,11 @@ function App() {
                       <div className="field-label">Username</div>
                       <div className="field-value">{entry.username}</div>
                     </div>
-                    <button className="btn btn-icon" onClick={() => copyToClipboard(entry.username)}>
+                    <button
+                      className="btn btn-icon"
+                      onClick={() => copyToClipboard(entry.username)}
+                      title="Copy username"
+                    >
                       <CopyIcon />
                     </button>
                   </div>
@@ -542,14 +732,24 @@ function App() {
                     <div>
                       <div className="field-label">Password</div>
                       <div className="field-value">
-                        {visiblePasswords.has(entry.id) ? entry.password : "••••••••••••"}
+                        {revealedSecrets[entry.id] !== undefined
+                          ? revealedSecrets[entry.id]
+                          : "••••••••••••"}
                       </div>
                     </div>
-                    <div style={{ display: 'flex', gap: '4px' }}>
-                      <button className="btn btn-icon" onClick={() => togglePasswordVisibility(entry.id)}>
-                        {visiblePasswords.has(entry.id) ? <EyeOffIcon /> : <EyeIcon />}
+                    <div style={{ display: "flex", gap: "4px" }}>
+                      <button
+                        className="btn btn-icon"
+                        onClick={() => togglePasswordVisibility(entry.id)}
+                        title={revealedSecrets[entry.id] !== undefined ? "Hide password" : "Reveal password"}
+                      >
+                        {revealedSecrets[entry.id] !== undefined ? <EyeOffIcon /> : <EyeIcon />}
                       </button>
-                      <button className="btn btn-icon" onClick={() => copyToClipboard(entry.password, true)}>
+                      <button
+                        className="btn btn-icon"
+                        onClick={() => copyEntryPassword(entry.id)}
+                        title="Copy password"
+                      >
                         <CopyIcon />
                       </button>
                     </div>
@@ -557,10 +757,18 @@ function App() {
                 </div>
 
                 <div className="card-actions">
-                  <button className="btn btn-secondary" style={{ flex: 1 }} onClick={() => { setSelectedEntry(entry); setShowAddModal(true); }}>
+                  <button
+                    className="btn btn-secondary"
+                    style={{ flex: 1 }}
+                    onClick={() => openEditModal(entry)}
+                  >
                     Edit
                   </button>
-                  <button className="btn btn-icon" onClick={() => handleDeletePassword(entry.id)}>
+                  <button
+                    className="btn btn-icon"
+                    onClick={() => setPendingDelete(entry)}
+                    title="Delete entry"
+                  >
                     <TrashIcon />
                   </button>
                 </div>
@@ -570,16 +778,21 @@ function App() {
         )}
       </main>
 
-      {/* Add/Edit Modal */}
       {showAddModal && (
         <AddPasswordModal
           entry={selectedEntry}
-          onClose={() => { setShowAddModal(false); setSelectedEntry(null); }}
-          onSave={async () => { await loadPasswords(); setShowAddModal(false); setSelectedEntry(null); }}
+          onClose={() => {
+            setShowAddModal(false);
+            setSelectedEntry(null);
+          }}
+          onSave={async () => {
+            await loadSummaries();
+            setShowAddModal(false);
+            setSelectedEntry(null);
+          }}
         />
       )}
 
-      {/* Generator Modal */}
       {showGeneratorModal && (
         <GeneratorModal
           onClose={() => setShowGeneratorModal(false)}
@@ -587,7 +800,6 @@ function App() {
         />
       )}
 
-      {/* Change Master Password Modal */}
       {showChangeMasterModal && (
         <ChangeMasterPasswordModal
           onClose={() => setShowChangeMasterModal(false)}
@@ -598,7 +810,47 @@ function App() {
         />
       )}
 
-      {/* Toast notification */}
+      {showBackupModal && (
+        <BackupModal
+          onClose={() => setShowBackupModal(false)}
+          onImported={async (count) => {
+            setShowBackupModal(false);
+            await loadSummaries();
+            showToast(`Imported ${count} new ${count === 1 ? "entry" : "entries"}`);
+          }}
+          onExported={() => {
+            showToast("Encrypted backup downloaded");
+          }}
+        />
+      )}
+
+      {pendingDelete && (
+        <div className="modal-overlay" onClick={() => setPendingDelete(null)}>
+          <div className="modal fade-in" onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <h3>Delete Password</h3>
+              <button className="btn btn-icon" onClick={() => setPendingDelete(null)}>
+                <CloseIcon />
+              </button>
+            </div>
+            <div className="modal-body">
+              <p>
+                Permanently delete <strong>{pendingDelete.site_name}</strong> ({pendingDelete.username})?
+                This cannot be undone.
+              </p>
+            </div>
+            <div className="modal-footer">
+              <button className="btn btn-secondary" onClick={() => setPendingDelete(null)}>
+                Cancel
+              </button>
+              <button className="btn btn-primary" onClick={confirmDeletePassword}>
+                Delete
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {toast && <div className="toast-notification fade-in">{toast}</div>}
     </div>
   );
@@ -610,7 +862,7 @@ function AddPasswordModal({
   onClose,
   onSave,
 }: {
-  entry: PasswordEntry | null;
+  entry: EditablePasswordEntry | null;
   onClose: () => void;
   onSave: () => void;
 }) {
@@ -649,7 +901,6 @@ function AddPasswordModal({
 
     try {
       if (entry) {
-        // Update
         const response = await invoke<CommandResponse<boolean>>("update_password", {
           id: entry.id,
           siteName,
@@ -663,7 +914,6 @@ function AddPasswordModal({
           return;
         }
       } else {
-        // Add new
         const response = await invoke<CommandResponse<number>>("add_password", {
           siteName,
           siteUrl,
@@ -677,7 +927,7 @@ function AddPasswordModal({
         }
       }
       onSave();
-    } catch (err) {
+    } catch {
       setError("Operation failed");
     } finally {
       setLoading(false);
@@ -752,6 +1002,7 @@ function AddPasswordModal({
                   {showPassword ? <EyeOffIcon /> : <EyeIcon />}
                 </button>
               </div>
+              <StrengthMeter password={password} />
               <button
                 type="button"
                 className="btn btn-ghost"
@@ -830,20 +1081,6 @@ function GeneratorModal({
     generate();
   }, [generate]);
 
-  const getStrengthClass = (s: string) => {
-    switch (s) {
-      case "Weak": return "weak";
-      case "Fair": return "fair";
-      case "Strong": return "strong";
-      case "VeryStrong": return "very-strong";
-      default: return "weak";
-    }
-  };
-
-  const copyToClipboard = async () => {
-    onCopy(password);
-  };
-
   return (
     <div className="modal-overlay" onClick={onClose}>
       <div className="modal fade-in" onClick={(e) => e.stopPropagation()}>
@@ -856,9 +1093,7 @@ function GeneratorModal({
 
         <div className="modal-body">
           <div className="generator-section">
-            <div className="generator-preview">
-              {password}
-            </div>
+            <div className="generator-preview">{password}</div>
 
             <div className="strength-indicator">
               <div className="strength-bar">
@@ -938,7 +1173,7 @@ function GeneratorModal({
           <button className="btn btn-secondary" onClick={generate}>
             <RefreshIcon /> Regenerate
           </button>
-          <button className="btn btn-primary" onClick={copyToClipboard}>
+          <button className="btn btn-primary" onClick={() => onCopy(password)}>
             <CopyIcon /> Copy Password
           </button>
         </div>
@@ -1024,12 +1259,13 @@ function ChangeMasterPasswordModal({
               <input
                 type="password"
                 className="form-input"
-                placeholder="At least 8 characters"
+                placeholder="Strong master password (8+ chars)"
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
                 required
                 minLength={8}
               />
+              <StrengthMeter password={newPassword} />
             </div>
 
             <div className="form-group">
@@ -1052,6 +1288,190 @@ function ChangeMasterPasswordModal({
             </button>
             <button type="submit" className="btn btn-primary" disabled={loading}>
               {loading ? "Re-encrypting..." : "Update Master Password"}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+// Encrypted Backup & Restore Modal
+function BackupModal({
+  onClose,
+  onImported,
+  onExported,
+}: {
+  onClose: () => void;
+  onImported: (count: number) => void;
+  onExported: () => void;
+}) {
+  const [mode, setMode] = useState<"export" | "import">("export");
+  const [backupPassword, setBackupPassword] = useState("");
+  const [backupFileText, setBackupFileText] = useState("");
+  const [backupFileName, setBackupFileName] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+
+  const handleExport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    setLoading(true);
+    try {
+      const res = await invoke<CommandResponse<string>>("export_vault_backup", {
+        backupPassword,
+      });
+      if (!res.success || !res.data) {
+        setError(res.error || "Failed to export encrypted backup");
+        return;
+      }
+
+      const blob = new Blob([res.data], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const dateStr = new Date().toISOString().slice(0, 10);
+      a.href = url;
+      a.download = `securevault-backup-${dateStr}.svbackup.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setBackupPassword("");
+      onExported();
+    } catch {
+      setError("Failed to export encrypted backup");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setBackupFileName(file.name);
+    const reader = new FileReader();
+    reader.onload = () => {
+      setBackupFileText(typeof reader.result === "string" ? reader.result : "");
+    };
+    reader.readAsText(file);
+  };
+
+  const handleImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError("");
+    if (!backupFileText) {
+      setError("Please choose a .svbackup.json file first");
+      return;
+    }
+    setLoading(true);
+    try {
+      const res = await invoke<CommandResponse<number>>("import_vault_backup", {
+        backupJson: backupFileText,
+        backupPassword,
+      });
+      if (res.success && typeof res.data === "number") {
+        setBackupPassword("");
+        onImported(res.data);
+      } else {
+        setError(res.error || "Failed to decrypt or import backup");
+      }
+    } catch {
+      setError("Failed to decrypt or import backup");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="modal-overlay" onClick={onClose}>
+      <div className="modal fade-in" onClick={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <h3>Encrypted Backup & Restore</h3>
+          <button className="btn btn-icon" onClick={onClose}>
+            <CloseIcon />
+          </button>
+        </div>
+
+        <form onSubmit={mode === "export" ? handleExport : handleImport}>
+          <div className="modal-body">
+            <div style={{ display: "flex", gap: "8px", marginBottom: "16px" }}>
+              <button
+                type="button"
+                className={`btn ${mode === "export" ? "btn-primary" : "btn-secondary"}`}
+                style={{ flex: 1 }}
+                onClick={() => {
+                  setMode("export");
+                  setError("");
+                }}
+              >
+                Export Backup
+              </button>
+              <button
+                type="button"
+                className={`btn ${mode === "import" ? "btn-primary" : "btn-secondary"}`}
+                style={{ flex: 1 }}
+                onClick={() => {
+                  setMode("import");
+                  setError("");
+                }}
+              >
+                Import Backup
+              </button>
+            </div>
+
+            {error && <div className="error-message">{error}</div>}
+
+            {mode === "import" && (
+              <div className="form-group">
+                <label className="form-label">Backup File (.svbackup.json)</label>
+                <input
+                  type="file"
+                  accept=".json,.svbackup.json"
+                  className="form-input"
+                  onChange={handleFileChange}
+                  required
+                />
+                {backupFileName && (
+                  <div className="strength-text" style={{ marginTop: "6px" }}>
+                    Selected: {backupFileName}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="form-group">
+              <label className="form-label">
+                {mode === "export" ? "Backup Encryption Password" : "Backup Password"}
+              </label>
+              <input
+                type="password"
+                className="form-input"
+                placeholder={
+                  mode === "export"
+                    ? "Strong passphrase to encrypt backup"
+                    : "Enter backup passphrase"
+                }
+                value={backupPassword}
+                onChange={(e) => setBackupPassword(e.target.value)}
+                required
+                minLength={8}
+              />
+              {mode === "export" && <StrengthMeter password={backupPassword} />}
+            </div>
+          </div>
+
+          <div className="modal-footer">
+            <button type="button" className="btn btn-secondary" onClick={onClose}>
+              Cancel
+            </button>
+            <button type="submit" className="btn btn-primary" disabled={loading}>
+              {loading
+                ? mode === "export"
+                  ? "Encrypting..."
+                  : "Importing..."
+                : mode === "export"
+                ? "Download Encrypted Backup"
+                : "Import Entries"}
             </button>
           </div>
         </form>

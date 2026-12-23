@@ -1,5 +1,7 @@
 /**
- * SecureVault Extension Popup Script
+ * SecureVault Extension Popup Script (Security Hardened)
+ * - Lists metadata summaries only (never stores plaintext passwords in DOM attributes)
+ * - Fetches a single entry's secret on-demand only when clicked to Copy or Autofill
  */
 
 document.addEventListener("DOMContentLoaded", () => {
@@ -9,27 +11,19 @@ document.addEventListener("DOMContentLoaded", () => {
     const openAppBtn = document.getElementById("open-app-btn");
     const connectionStatus = document.getElementById("connection-status");
 
-    let allPasswords = [];
+    let allSummaries = [];
     let showingGenerator = false;
 
-    // Check connection status
     checkConnection();
-
-    // Load passwords
     loadPasswords();
 
-    // Event listeners
     searchInput.addEventListener("input", filterPasswords);
     generateBtn.addEventListener("click", toggleGenerator);
     openAppBtn.addEventListener("click", () => {
-        // Re-probe connection and reload vault entries
         checkConnection();
         loadPasswords();
     });
 
-    /**
-     * Check connection to desktop app
-     */
     function checkConnection() {
         chrome.runtime.sendMessage({ action: "checkConnection" }, (response) => {
             if (chrome.runtime.lastError || !response) {
@@ -47,21 +41,17 @@ document.addEventListener("DOMContentLoaded", () => {
         });
     }
 
-    /**
-     * Set connection status UI
-     */
     function setConnectionStatus(status, text) {
         connectionStatus.className = `status-bar status-${status}`;
         connectionStatus.querySelector(".status-text").textContent = text;
     }
 
-    /**
-     * Load all passwords
-     */
     function loadPasswords() {
         chrome.runtime.sendMessage({ action: "getAllPasswords" }, (response) => {
             if (chrome.runtime.lastError || !response || !response.success) {
-                const errMsg = (response && response.error) || "Make sure the desktop app is running and unlocked";
+                const errMsg =
+                    (response && response.error) ||
+                    "Make sure the desktop app is running and unlocked";
                 passwordList.innerHTML = `
           <div class="empty-state">
             <p>Vault unavailable</p>
@@ -71,16 +61,28 @@ document.addEventListener("DOMContentLoaded", () => {
                 return;
             }
 
-            allPasswords = response.data || [];
-            renderPasswords(allPasswords);
+            allSummaries = response.data || [];
+            renderPasswords(allSummaries);
         });
     }
 
-    /**
-     * Render password list
-     */
-    function renderPasswords(passwords) {
-        if (passwords.length === 0) {
+    function fetchSecret(entryId) {
+        return new Promise((resolve) => {
+            chrome.runtime.sendMessage(
+                { action: "getPasswordSecret", entryId },
+                (response) => {
+                    if (chrome.runtime.lastError || !response || !response.success) {
+                        resolve(null);
+                    } else {
+                        resolve(response.data);
+                    }
+                }
+            );
+        });
+    }
+
+    function renderPasswords(summaries) {
+        if (summaries.length === 0) {
             passwordList.innerHTML = `
         <div class="empty-state">
           <p>No passwords found</p>
@@ -90,16 +92,16 @@ document.addEventListener("DOMContentLoaded", () => {
             return;
         }
 
-        passwordList.innerHTML = passwords
+        passwordList.innerHTML = summaries
             .map(
                 (entry, i) => `
       <div class="password-item" data-index="${i}">
-        <div class="item-icon">${escapeHtml(entry.site_name.charAt(0).toUpperCase())}</div>
+        <div class="item-icon">${escapeHtml((entry.site_name || "?").charAt(0).toUpperCase())}</div>
         <div class="item-info">
           <div class="item-name">${escapeHtml(entry.site_name)}</div>
           <div class="item-username">${escapeHtml(entry.username)}</div>
         </div>
-        <button class="item-copy" data-password="${escapeAttr(entry.password)}" title="Copy password">
+        <button class="item-copy" data-id="${Number(entry.id)}" title="Copy password">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16">
             <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
             <path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"></path>
@@ -110,14 +112,16 @@ document.addEventListener("DOMContentLoaded", () => {
             )
             .join("");
 
-        // Copy handlers
+        // On-demand copy handler (secret never stored in DOM)
         passwordList.querySelectorAll(".item-copy").forEach((btn) => {
-            btn.addEventListener("click", (e) => {
+            btn.addEventListener("click", async (e) => {
                 e.stopPropagation();
-                const password = btn.getAttribute("data-password");
-                copyToClipboard(password);
+                const entryId = Number(btn.getAttribute("data-id"));
+                const secret = await fetchSecret(entryId);
+                if (typeof secret !== "string") return;
 
-                // Visual feedback
+                copyToClipboard(secret);
+
                 btn.innerHTML = `
           <svg viewBox="0 0 24 24" fill="none" stroke="#3fb950" stroke-width="2" width="16" height="16">
             <polyline points="20 6 9 17 4 12"></polyline>
@@ -134,16 +138,19 @@ document.addEventListener("DOMContentLoaded", () => {
             });
         });
 
-        // Click on item to autofill on active tab
+        // On-demand autofill handler
         passwordList.querySelectorAll(".password-item").forEach((item, i) => {
-            item.addEventListener("click", () => {
-                const entry = passwords[i];
+            item.addEventListener("click", async () => {
+                const entry = summaries[i];
+                const secret = await fetchSecret(entry.id);
+                if (typeof secret !== "string") return;
+
                 chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
                     if (tabs[0]) {
                         chrome.tabs.sendMessage(tabs[0].id, {
                             action: "autofill",
                             username: entry.username,
-                            password: entry.password,
+                            password: secret,
                         });
                         window.close();
                     }
@@ -152,17 +159,14 @@ document.addEventListener("DOMContentLoaded", () => {
         });
     }
 
-    /**
-     * Filter passwords based on search
-     */
     function filterPasswords() {
         const query = searchInput.value.toLowerCase();
         if (!query) {
-            renderPasswords(allPasswords);
+            renderPasswords(allSummaries);
             return;
         }
 
-        const filtered = allPasswords.filter(
+        const filtered = allSummaries.filter(
             (p) =>
                 p.site_name.toLowerCase().includes(query) ||
                 p.site_url.toLowerCase().includes(query) ||
@@ -171,14 +175,11 @@ document.addEventListener("DOMContentLoaded", () => {
         renderPasswords(filtered);
     }
 
-    /**
-     * Toggle password generator view
-     */
     function toggleGenerator() {
         if (showingGenerator) {
             showingGenerator = false;
             generateBtn.textContent = "Generate";
-            renderPasswords(allPasswords);
+            renderPasswords(allSummaries);
             return;
         }
 
@@ -186,9 +187,6 @@ document.addEventListener("DOMContentLoaded", () => {
         generatePassword();
     }
 
-    /**
-     * Generate a password and show it
-     */
     function generatePassword() {
         passwordList.innerHTML = `
       <div class="loading"><div class="spinner"></div></div>
@@ -232,12 +230,8 @@ document.addEventListener("DOMContentLoaded", () => {
         );
     }
 
-    /**
-     * Copy text to clipboard
-     */
     function copyToClipboard(text) {
         navigator.clipboard.writeText(text).catch(() => {
-            // Fallback
             const textarea = document.createElement("textarea");
             textarea.value = text;
             document.body.appendChild(textarea);
@@ -247,24 +241,9 @@ document.addEventListener("DOMContentLoaded", () => {
         });
     }
 
-    /**
-     * Escape HTML
-     */
     function escapeHtml(str) {
         const div = document.createElement("div");
-        div.textContent = str;
+        div.textContent = str == null ? "" : String(str);
         return div.innerHTML;
-    }
-
-    /**
-     * Escape attribute value
-     */
-    function escapeAttr(str) {
-        return str
-            .replace(/&/g, "&amp;")
-            .replace(/"/g, "&quot;")
-            .replace(/'/g, "&#39;")
-            .replace(/</g, "&lt;")
-            .replace(/>/g, "&gt;");
     }
 });
