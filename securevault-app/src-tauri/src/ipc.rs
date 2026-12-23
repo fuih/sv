@@ -270,7 +270,7 @@ fn process_ipc_request(
                     "error": "site_name and password are required"
                 })
             } else {
-                let res = commands::add_password(site_name, site_url, username, password, notes);
+                let res = commands::add_password(site_name, site_url, username, password, notes, None);
                 if res.success {
                     on_vault_changed();
                 }

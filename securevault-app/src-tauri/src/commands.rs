@@ -1,16 +1,22 @@
 //! Tauri commands for SecureVault
-//! Hardened IPC commands exposed to the desktop frontend and local extension bridge:
-//! - On-demand single-secret decryption (never bulk-dumps plaintext passwords on unlock)
-//! - Non-blocking async Argon2id key derivation (spawn_blocking)
-//! - Failed-unlock exponential backoff throttling
-//! - Zeroized secret parameters and backend master-password strength enforcement
-//! - Encrypted portable backup export & import
+//! Hardened IPC commands aligned with Bitwarden & KeePassXC best practices:
+//! - Envelope encryption (Master Password [+ Key File] -> Argon2id KEK -> Vault DEK)
+//! - On-demand single-secret decryption & live RFC 6238 TOTP generation
+//! - Non-blocking async Argon2id key derivation with failed-unlock backoff
+//! - Diceware passphrase generation, Vault Health auditing, encrypted password history
+//! - Configurable auto-lock timeout and encrypted portable backups
 
-use crate::database::{DatabaseError, NewPasswordEntry, PasswordEntrySummary, Vault};
-use crate::password::{self, PasswordOptions, PasswordStrength};
+use crate::crypto;
+use crate::database::{
+    DatabaseError, NewPasswordEntry, PasswordEntrySummary, PasswordHistoryItem, Vault,
+    VaultHealthReport, DEFAULT_AUTO_LOCK_SECS,
+};
+use crate::password::{self, PassphraseOptions, PasswordOptions, PasswordStrength};
+use crate::totp::TotpCode;
 use once_cell::sync::Lazy;
 use parking_lot::Mutex;
 use serde::Serialize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
@@ -20,6 +26,9 @@ static VAULT: Lazy<Arc<Mutex<Option<Vault>>>> = Lazy::new(|| Arc::new(Mutex::new
 
 /// Last interactive desktop activity timestamp for auto-lock
 static LAST_ACTIVITY: Lazy<Mutex<Instant>> = Lazy::new(|| Mutex::new(Instant::now()));
+
+/// Configurable auto-lock timeout in seconds (persisted in vault_config)
+static AUTO_LOCK_SECS: AtomicU64 = AtomicU64::new(DEFAULT_AUTO_LOCK_SECS);
 
 /// Unlock brute-force throttling state
 #[derive(Default)]
@@ -31,27 +40,22 @@ struct UnlockThrottle {
 static UNLOCK_THROTTLE: Lazy<Mutex<UnlockThrottle>> =
     Lazy::new(|| Mutex::new(UnlockThrottle::default()));
 
-/// Auto-lock timeout (5 minutes)
-const AUTO_LOCK_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// Update activity timestamp only when the vault is currently unlocked
 fn update_activity_if_unlocked(vault: &Vault) {
     if vault.is_unlocked() {
         *LAST_ACTIVITY.lock() = Instant::now();
     }
 }
 
-/// Check if auto-lock should trigger
 fn check_auto_lock() {
+    let timeout = Duration::from_secs(AUTO_LOCK_SECS.load(Ordering::Relaxed));
     let last_activity = *LAST_ACTIVITY.lock();
-    if last_activity.elapsed() > AUTO_LOCK_TIMEOUT {
+    if last_activity.elapsed() > timeout {
         if let Some(vault) = VAULT.lock().as_mut() {
             vault.lock();
         }
     }
 }
 
-/// Validate master / backup password strength on the backend
 fn validate_strong_password(pw: &str, label: &str) -> Result<(), String> {
     if pw.chars().count() < 8 {
         return Err(format!("{} must be at least 8 characters", label));
@@ -65,7 +69,6 @@ fn validate_strong_password(pw: &str, label: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Response type for commands
 #[derive(Serialize)]
 pub struct CommandResponse<T> {
     pub success: bool,
@@ -91,21 +94,20 @@ impl<T> CommandResponse<T> {
     }
 }
 
-/// Vault status info
 #[derive(Serialize)]
 pub struct VaultStatus {
     pub initialized: bool,
     pub unlocked: bool,
+    pub requires_keyfile: bool,
+    pub auto_lock_secs: u64,
 }
 
-/// Summary list response (no raw passwords; includes count of any unreadable rows)
 #[derive(Serialize)]
 pub struct VaultSummariesResponse {
     pub entries: Vec<PasswordEntrySummary>,
     pub corrupted_count: usize,
 }
 
-/// Generated password response
 #[derive(Serialize)]
 pub struct GeneratedPassword {
     pub password: String,
@@ -113,7 +115,6 @@ pub struct GeneratedPassword {
     pub entropy: f64,
 }
 
-/// Get the SecureVault local data directory
 pub fn get_data_dir() -> std::path::PathBuf {
     let data_dir = dirs::data_local_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
@@ -123,9 +124,19 @@ pub fn get_data_dir() -> std::path::PathBuf {
     data_dir
 }
 
-/// Get the database path
 fn get_db_path() -> std::path::PathBuf {
     get_data_dir().join("vault.db")
+}
+
+fn build_vault_status(vault: &Vault) -> VaultStatus {
+    let auto_lock_secs = vault.get_auto_lock_secs();
+    AUTO_LOCK_SECS.store(auto_lock_secs, Ordering::Relaxed);
+    VaultStatus {
+        initialized: vault.is_initialized().unwrap_or(false),
+        unlocked: vault.is_unlocked(),
+        requires_keyfile: vault.requires_keyfile(),
+        auto_lock_secs,
+    }
 }
 
 /// Initialize vault on app startup (idempotent if already opened)
@@ -134,12 +145,7 @@ pub fn init_vault() -> CommandResponse<VaultStatus> {
     {
         let vault_guard = VAULT.lock();
         if let Some(vault) = vault_guard.as_ref() {
-            let initialized = vault.is_initialized().unwrap_or(false);
-            let unlocked = vault.is_unlocked();
-            return CommandResponse::ok(VaultStatus {
-                initialized,
-                unlocked,
-            });
+            return CommandResponse::ok(build_vault_status(vault));
         }
     }
 
@@ -147,42 +153,41 @@ pub fn init_vault() -> CommandResponse<VaultStatus> {
 
     match Vault::open(&db_path) {
         Ok(vault) => {
-            let initialized = vault.is_initialized().unwrap_or(false);
-            let unlocked = vault.is_unlocked();
+            let status = build_vault_status(&vault);
             *VAULT.lock() = Some(vault);
-
-            CommandResponse::ok(VaultStatus {
-                initialized,
-                unlocked,
-            })
+            CommandResponse::ok(status)
         }
         Err(e) => CommandResponse::err(e.to_string()),
     }
 }
 
-/// Get vault status (does NOT extend auto-lock timer)
+/// Get vault status (does NOT reset desktop auto-lock timer)
 #[tauri::command]
 pub fn get_vault_status() -> CommandResponse<VaultStatus> {
     check_auto_lock();
 
     let vault_guard = VAULT.lock();
     match vault_guard.as_ref() {
-        Some(vault) => {
-            let initialized = vault.is_initialized().unwrap_or(false);
-            let unlocked = vault.is_unlocked();
-            CommandResponse::ok(VaultStatus {
-                initialized,
-                unlocked,
-            })
-        }
+        Some(vault) => CommandResponse::ok(build_vault_status(vault)),
         None => CommandResponse::err("Vault not initialized".to_string()),
     }
 }
 
-/// Set up vault with a strong master password (async so Argon2id doesn't freeze the UI)
+/// Generate a fresh 512-bit CSPRNG Key File (KeePassXC-style second factor for vault unlock)
 #[tauri::command]
-pub async fn setup_vault(master_password: String) -> CommandResponse<bool> {
+pub fn generate_keyfile() -> CommandResponse<String> {
+    CommandResponse::ok(crypto::generate_keyfile())
+}
+
+/// Set up vault with strong master password and optional Key File (async Argon2id)
+#[tauri::command]
+pub async fn setup_vault(
+    master_password: String,
+    keyfile_content: Option<String>,
+) -> CommandResponse<bool> {
     let master_password = Zeroizing::new(master_password);
+    let keyfile_content = keyfile_content.map(Zeroizing::new);
+
     if let Err(msg) = validate_strong_password(&master_password, "Master password") {
         return CommandResponse::err(msg);
     }
@@ -190,13 +195,19 @@ pub async fn setup_vault(master_password: String) -> CommandResponse<bool> {
     let res = tauri::async_runtime::spawn_blocking(move || {
         let mut vault_guard = VAULT.lock();
         match vault_guard.as_mut() {
-            Some(vault) => match vault.initialize(&master_password) {
-                Ok(_) => {
-                    update_activity_if_unlocked(vault);
-                    CommandResponse::ok(true)
+            Some(vault) => {
+                let kf_slice = keyfile_content
+                    .as_ref()
+                    .map(|z| z.as_bytes())
+                    .filter(|b| !b.is_empty());
+                match vault.initialize_with_keyfile(&master_password, kf_slice) {
+                    Ok(_) => {
+                        update_activity_if_unlocked(vault);
+                        CommandResponse::ok(true)
+                    }
+                    Err(e) => CommandResponse::err(e.to_string()),
                 }
-                Err(e) => CommandResponse::err(e.to_string()),
-            },
+            }
             None => CommandResponse::err("Vault not opened".to_string()),
         }
     })
@@ -205,12 +216,15 @@ pub async fn setup_vault(master_password: String) -> CommandResponse<bool> {
     res.unwrap_or_else(|e| CommandResponse::err(format!("Task failed: {}", e)))
 }
 
-/// Unlock vault with brute-force backoff throttling and non-blocking Argon2id derivation
+/// Unlock vault with brute-force backoff throttling, optional Key File, and non-blocking Argon2id
 #[tauri::command]
-pub async fn unlock_vault(master_password: String) -> CommandResponse<bool> {
+pub async fn unlock_vault(
+    master_password: String,
+    keyfile_content: Option<String>,
+) -> CommandResponse<bool> {
     let master_password = Zeroizing::new(master_password);
+    let keyfile_content = keyfile_content.map(Zeroizing::new);
 
-    // Check active backoff cooldown
     {
         let throttle = UNLOCK_THROTTLE.lock();
         if let Some(until) = throttle.locked_until {
@@ -228,32 +242,39 @@ pub async fn unlock_vault(master_password: String) -> CommandResponse<bool> {
     let res = tauri::async_runtime::spawn_blocking(move || {
         let mut vault_guard = VAULT.lock();
         match vault_guard.as_mut() {
-            Some(vault) => match vault.unlock(&master_password) {
-                Ok(_) => {
-                    let mut throttle = UNLOCK_THROTTLE.lock();
-                    throttle.failed_attempts = 0;
-                    throttle.locked_until = None;
-                    update_activity_if_unlocked(vault);
-                    CommandResponse::ok(true)
-                }
-                Err(DatabaseError::InvalidPassword) => {
-                    let mut throttle = UNLOCK_THROTTLE.lock();
-                    throttle.failed_attempts = throttle.failed_attempts.saturating_add(1);
-                    if throttle.failed_attempts >= 3 {
-                        let exp = (throttle.failed_attempts - 2).min(5);
-                        let delay_secs = (1u64 << exp).min(30);
-                        throttle.locked_until =
-                            Some(Instant::now() + Duration::from_secs(delay_secs));
-                        CommandResponse::err(format!(
-                            "Invalid master password (retry in {}s)",
-                            delay_secs
-                        ))
-                    } else {
-                        CommandResponse::err("Invalid master password".to_string())
+            Some(vault) => {
+                let kf_slice = keyfile_content
+                    .as_ref()
+                    .map(|z| z.as_bytes())
+                    .filter(|b| !b.is_empty());
+                match vault.unlock_with_keyfile(&master_password, kf_slice) {
+                    Ok(_) => {
+                        let mut throttle = UNLOCK_THROTTLE.lock();
+                        throttle.failed_attempts = 0;
+                        throttle.locked_until = None;
+                        AUTO_LOCK_SECS.store(vault.get_auto_lock_secs(), Ordering::Relaxed);
+                        update_activity_if_unlocked(vault);
+                        CommandResponse::ok(true)
                     }
+                    Err(DatabaseError::InvalidPassword) => {
+                        let mut throttle = UNLOCK_THROTTLE.lock();
+                        throttle.failed_attempts = throttle.failed_attempts.saturating_add(1);
+                        if throttle.failed_attempts >= 3 {
+                            let exp = (throttle.failed_attempts - 2).min(5);
+                            let delay_secs = (1u64 << exp).min(30);
+                            throttle.locked_until =
+                                Some(Instant::now() + Duration::from_secs(delay_secs));
+                            CommandResponse::err(format!(
+                                "Invalid master password or key file (retry in {}s)",
+                                delay_secs
+                            ))
+                        } else {
+                            CommandResponse::err("Invalid master password or key file".to_string())
+                        }
+                    }
+                    Err(e) => CommandResponse::err(e.to_string()),
                 }
-                Err(e) => CommandResponse::err(e.to_string()),
-            },
+            }
             None => CommandResponse::err("Vault not opened".to_string()),
         }
     })
@@ -266,7 +287,6 @@ pub async fn unlock_vault(master_password: String) -> CommandResponse<bool> {
 #[tauri::command]
 pub fn lock_vault() -> CommandResponse<bool> {
     let mut vault_guard = VAULT.lock();
-
     match vault_guard.as_mut() {
         Some(vault) => {
             vault.lock();
@@ -276,14 +296,37 @@ pub fn lock_vault() -> CommandResponse<bool> {
     }
 }
 
-/// Change the master password and atomically re-encrypt all entries (non-blocking)
+/// Update configurable auto-lock timeout (60..=3600 seconds)
+#[tauri::command]
+pub fn set_auto_lock_timeout(secs: u64) -> CommandResponse<u64> {
+    check_auto_lock();
+    let vault_guard = VAULT.lock();
+    match vault_guard.as_ref() {
+        Some(vault) => match vault.set_auto_lock_secs(secs) {
+            Ok(clamped) => {
+                AUTO_LOCK_SECS.store(clamped, Ordering::Relaxed);
+                update_activity_if_unlocked(vault);
+                CommandResponse::ok(clamped)
+            }
+            Err(e) => CommandResponse::err(e.to_string()),
+        },
+        None => CommandResponse::err("Vault not opened".to_string()),
+    }
+}
+
+/// Change master password (and optionally Key File) via instant O(1) Envelope DEK re-wrapping
 #[tauri::command]
 pub async fn change_master_password(
     current_password: String,
+    current_keyfile: Option<String>,
     new_password: String,
+    new_keyfile: Option<String>,
 ) -> CommandResponse<bool> {
     let current_password = Zeroizing::new(current_password);
+    let current_keyfile = current_keyfile.map(Zeroizing::new);
     let new_password = Zeroizing::new(new_password);
+    let new_keyfile = new_keyfile.map(Zeroizing::new);
+
     check_auto_lock();
 
     if let Err(msg) = validate_strong_password(&new_password, "New master password") {
@@ -297,13 +340,26 @@ pub async fn change_master_password(
                 if !vault.is_unlocked() {
                     return CommandResponse::err("Vault is locked".to_string());
                 }
-                match vault.change_master_password(&current_password, &new_password) {
+                let cur_kf = current_keyfile
+                    .as_ref()
+                    .map(|z| z.as_bytes())
+                    .filter(|b| !b.is_empty());
+                let nxt_kf = new_keyfile
+                    .as_ref()
+                    .map(|z| z.as_bytes())
+                    .filter(|b| !b.is_empty());
+                match vault.change_master_password_with_keyfile(
+                    &current_password,
+                    cur_kf,
+                    &new_password,
+                    nxt_kf,
+                ) {
                     Ok(_) => {
                         update_activity_if_unlocked(vault);
                         CommandResponse::ok(true)
                     }
                     Err(DatabaseError::InvalidPassword) => {
-                        CommandResponse::err("Current master password is incorrect".to_string())
+                        CommandResponse::err("Current master password or key file is incorrect".to_string())
                     }
                     Err(e) => CommandResponse::err(e.to_string()),
                 }
@@ -316,7 +372,7 @@ pub async fn change_master_password(
     res.unwrap_or_else(|e| CommandResponse::err(format!("Task failed: {}", e)))
 }
 
-/// Get all password summaries WITHOUT raw passwords (desktop UI)
+/// Get all password summaries WITHOUT raw secrets (desktop UI)
 #[tauri::command]
 pub fn get_password_summaries() -> CommandResponse<VaultSummariesResponse> {
     check_auto_lock();
@@ -386,6 +442,75 @@ pub fn get_password_secret(id: i64) -> CommandResponse<String> {
     }
 }
 
+/// Decrypt a single entry's TOTP secret on-demand (for editing)
+#[tauri::command]
+pub fn get_entry_totp_secret(id: i64) -> CommandResponse<Option<String>> {
+    check_auto_lock();
+
+    let vault_guard = VAULT.lock();
+    match vault_guard.as_ref() {
+        Some(vault) => match vault.get_entry_totp_secret(id) {
+            Ok(secret) => {
+                update_activity_if_unlocked(vault);
+                CommandResponse::ok(secret.map(|z| z.to_string()))
+            }
+            Err(e) => CommandResponse::err(e.to_string()),
+        },
+        None => CommandResponse::err("Vault not opened".to_string()),
+    }
+}
+
+/// Generate the live 6-digit RFC 6238 TOTP code for an entry
+#[tauri::command]
+pub fn get_entry_totp_code(id: i64) -> CommandResponse<Option<TotpCode>> {
+    check_auto_lock();
+
+    let vault_guard = VAULT.lock();
+    match vault_guard.as_ref() {
+        Some(vault) => match vault.get_entry_totp_code(id) {
+            Ok(code) => CommandResponse::ok(code),
+            Err(e) => CommandResponse::err(e.to_string()),
+        },
+        None => CommandResponse::err("Vault not opened".to_string()),
+    }
+}
+
+/// Retrieve encrypted password history (last 5 previous passwords) for an entry
+#[tauri::command]
+pub fn get_password_history(entry_id: i64) -> CommandResponse<Vec<PasswordHistoryItem>> {
+    check_auto_lock();
+
+    let vault_guard = VAULT.lock();
+    match vault_guard.as_ref() {
+        Some(vault) => match vault.get_password_history(entry_id) {
+            Ok(items) => {
+                update_activity_if_unlocked(vault);
+                CommandResponse::ok(items)
+            }
+            Err(e) => CommandResponse::err(e.to_string()),
+        },
+        None => CommandResponse::err("Vault not opened".to_string()),
+    }
+}
+
+/// Run local Vault Health audit (weak, reused, and aging passwords; no plaintext secrets returned)
+#[tauri::command]
+pub fn audit_vault_health() -> CommandResponse<VaultHealthReport> {
+    check_auto_lock();
+
+    let vault_guard = VAULT.lock();
+    match vault_guard.as_ref() {
+        Some(vault) => match vault.audit_vault_health() {
+            Ok(report) => {
+                update_activity_if_unlocked(vault);
+                CommandResponse::ok(report)
+            }
+            Err(e) => CommandResponse::err(e.to_string()),
+        },
+        None => CommandResponse::err("Vault not opened".to_string()),
+    }
+}
+
 /// Search password summaries (without raw passwords)
 #[tauri::command]
 pub fn search_passwords(query: String) -> CommandResponse<Vec<PasswordEntrySummary>> {
@@ -406,7 +531,7 @@ pub fn search_passwords(query: String) -> CommandResponse<Vec<PasswordEntrySumma
     }
 }
 
-/// Add a new password entry
+/// Add a new password entry (with optional TOTP 2FA secret / otpauth URI)
 #[tauri::command]
 pub fn add_password(
     site_name: String,
@@ -414,6 +539,7 @@ pub fn add_password(
     username: String,
     password: String,
     notes: String,
+    totp_secret: Option<String>,
 ) -> CommandResponse<i64> {
     check_auto_lock();
 
@@ -426,6 +552,7 @@ pub fn add_password(
                 username,
                 password,
                 notes,
+                totp_secret,
             };
 
             match vault.add_entry(entry) {
@@ -440,7 +567,7 @@ pub fn add_password(
     }
 }
 
-/// Update a password entry
+/// Update a password entry (archives previous password into encrypted password_history)
 #[tauri::command]
 pub fn update_password(
     id: i64,
@@ -449,11 +576,12 @@ pub fn update_password(
     username: String,
     password: String,
     notes: String,
+    totp_secret: Option<String>,
 ) -> CommandResponse<bool> {
     check_auto_lock();
 
-    let vault_guard = VAULT.lock();
-    match vault_guard.as_ref() {
+    let mut vault_guard = VAULT.lock();
+    match vault_guard.as_mut() {
         Some(vault) => {
             let entry = NewPasswordEntry {
                 site_name,
@@ -461,6 +589,7 @@ pub fn update_password(
                 username,
                 password,
                 notes,
+                totp_secret,
             };
 
             match vault.update_entry(id, entry) {
@@ -548,7 +677,7 @@ pub async fn import_vault_backup(
     res.unwrap_or_else(|e| CommandResponse::err(format!("Task failed: {}", e)))
 }
 
-/// Generate a secure password
+/// Generate a secure random character password
 #[tauri::command]
 pub fn generate_password(
     length: Option<usize>,
@@ -573,6 +702,39 @@ pub fn generate_password(
 
     CommandResponse::ok(GeneratedPassword {
         password,
+        strength,
+        entropy,
+    })
+}
+
+/// Generate a memorable Diceware-style passphrase
+#[tauri::command]
+pub fn generate_passphrase(
+    word_count: Option<usize>,
+    separator: Option<String>,
+    capitalize: Option<bool>,
+    include_number: Option<bool>,
+) -> CommandResponse<GeneratedPassword> {
+    let options = PassphraseOptions {
+        word_count: word_count.unwrap_or(6),
+        separator: separator.unwrap_or_else(|| "-".to_string()),
+        capitalize: capitalize.unwrap_or(true),
+        include_number: include_number.unwrap_or(true),
+    };
+
+    let (phrase, entropy) = password::generate_passphrase(&options);
+    let strength = if entropy < 40.0 {
+        PasswordStrength::Weak
+    } else if entropy < 52.0 {
+        PasswordStrength::Fair
+    } else if entropy < 64.0 {
+        PasswordStrength::Strong
+    } else {
+        PasswordStrength::VeryStrong
+    };
+
+    CommandResponse::ok(GeneratedPassword {
+        password: phrase,
         strength,
         entropy,
     })

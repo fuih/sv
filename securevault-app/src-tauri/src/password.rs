@@ -12,6 +12,101 @@ const DIGITS: &[u8] = b"0123456789";
 const SPECIAL: &[u8] = b"!@#$%^&*()_+-=[]{}|;:,.<>?";
 const AMBIGUOUS: &[u8] = b"0O1lI";
 
+/// Curated 256-word Diceware-style wordlist (exactly 8 bits of entropy per random word)
+const WORDLIST: &[&str] = &[
+    "acorn", "agate", "alder", "amber", "anchor", "anise", "anvil", "apple",
+    "apron", "arbor", "arrow", "aspen", "atlas", "attic", "audio", "autumn",
+    "badge", "bagel", "baker", "bamboo", "banjo", "barge", "basil", "basin",
+    "beach", "beech", "berry", "bison", "blade", "blaze", "bloom", "board",
+    "bough", "boxer", "braid", "brass", "breeze", "brick", "brook", "brush",
+    "cabin", "cable", "cacao", "cairn", "camel", "canal", "canoe", "caper",
+    "cargo", "carob", "cedar", "cello", "chalk", "charm", "chart", "chase",
+    "chess", "chime", "cider", "cinder", "citrus", "clasp", "cliff", "cloak",
+    "clock", "cloud", "clover", "coach", "coast", "cobra", "cocoa", "comet",
+    "coral", "couch", "crane", "creek", "crest", "crisp", "crown", "crumb",
+    "daisy", "dance", "delta", "depot", "derby", "diner", "dingo", "diver",
+    "dodge", "donor", "draft", "drake", "drift", "drill", "drone", "druid",
+    "eagle", "earth", "ebony", "edger", "egret", "elbow", "elder", "ember",
+    "entry", "epoch", "equip", "essay", "fable", "facet", "fairy", "falcon",
+    "feast", "ferry", "fiber", "field", "finch", "fjord", "flame", "flask",
+    "flint", "flora", "flute", "focus", "forge", "foyer", "frame", "frost",
+    "gable", "gavel", "gecko", "giant", "ginger", "glade", "glaze", "gleam",
+    "glide", "globe", "gnome", "goose", "grain", "grape", "graph", "grove",
+    "guild", "gully", "harbor", "haven", "hazel", "hearth", "hedge", "helix",
+    "heron", "hiker", "holly", "honey", "horse", "hound", "hover", "hyena",
+    "icing", "igloo", "image", "index", "indigo", "inlet", "ivory", "jaunt",
+    "jelly", "jewel", "joker", "jolly", "joust", "jumbo", "kayak", "kebab",
+    "kestrel", "kettle", "khaki", "knoll", "koala", "label", "ladle", "lagoon",
+    "lance", "larch", "laser", "latch", "laurel", "ledge", "lemon", "lemur",
+    "lilac", "linen", "llama", "lodge", "lotus", "lunar", "lynx", "lyric",
+    "macaw", "mango", "manor", "maple", "marsh", "mason", "medal", "melon",
+    "merit", "metro", "midge", "miner", "mirth", "mocha", "moose", "mossy",
+    "mural", "nacre", "nanny", "navel", "nectar", "nerve", "nexus", "niche",
+    "noble", "north", "notch", "novel", "nudge", "nutmeg", "oasis", "oboe",
+    "ocean", "ochre", "olive", "omega", "onion", "onyx", "opera", "orbit",
+    "orchid", "otter", "ounce", "ovary", "oxide", "ozone", "panda", "panel",
+    "pansy", "paper", "parka", "peach", "pearl", "pebble", "pecan", "pedal",
+];
+
+/// Diceware passphrase generation options
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PassphraseOptions {
+    pub word_count: usize,
+    pub separator: String,
+    pub capitalize: bool,
+    pub include_number: bool,
+}
+
+impl Default for PassphraseOptions {
+    fn default() -> Self {
+        Self {
+            word_count: 6,
+            separator: "-".to_string(),
+            capitalize: true,
+            include_number: true,
+        }
+    }
+}
+
+/// Generate a cryptographically random Diceware-style passphrase + its exact bit entropy
+pub fn generate_passphrase(options: &PassphraseOptions) -> (String, f64) {
+    let count = options.word_count.clamp(4, 12);
+    let mut words: Vec<String> = Vec::with_capacity(count);
+
+    for _ in 0..count {
+        let raw = *WORDLIST.choose(&mut OsRng).unwrap_or(&"amber");
+        if options.capitalize {
+            let mut chars = raw.chars();
+            let cap = match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => String::new(),
+            };
+            words.push(cap);
+        } else {
+            words.push(raw.to_string());
+        }
+    }
+
+    let mut entropy = (count as f64) * (WORDLIST.len() as f64).log2();
+
+    if options.include_number {
+        let mut digit_buf = [0u8; 2];
+        rand::RngCore::fill_bytes(&mut OsRng, &mut digit_buf);
+        let num = u16::from_le_bytes(digit_buf) % 100;
+        let idx = (digit_buf[0] as usize) % words.len();
+        words[idx].push_str(&format!("{:02}", num));
+        entropy += (100f64).log2();
+    }
+
+    let sep = if options.separator.is_empty() {
+        "-"
+    } else {
+        options.separator.as_str()
+    };
+
+    (words.join(sep), entropy)
+}
+
 /// Password generation options
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PasswordOptions {
@@ -280,5 +375,15 @@ mod tests {
         assert_eq!(calculate_entropy("11111111111111111111"), 0.0);
         assert_eq!(evaluate_strength("11111111111111111111"), PasswordStrength::Weak);
         assert_eq!(evaluate_strength("abababababababab"), PasswordStrength::Weak);
+    }
+
+    #[test]
+    fn test_passphrase_generation() {
+        let opts = PassphraseOptions::default();
+        let (phrase, entropy) = generate_passphrase(&opts);
+        assert_eq!(phrase.split('-').count(), 6);
+        // 6 words * 8 bits + 2-digit number (~6.64 bits) ≈ 54.6 bits
+        assert!(entropy > 54.0);
+        assert_eq!(WORDLIST.len(), 256);
     }
 }

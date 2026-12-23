@@ -15,14 +15,16 @@ use zeroize::Zeroizing;
 pub const SALT_SIZE: usize = 32;
 pub const NONCE_SIZE: usize = 12;
 pub const KEY_SIZE: usize = 32;
+pub const KEYFILE_SIZE: usize = 64;
 
 /// Default Argon2id parameters (memory-hard for brute-force resistance)
 pub const DEFAULT_ARGON2_MEMORY_KB: u32 = 65536; // 64 MiB
 pub const DEFAULT_ARGON2_ITERATIONS: u32 = 4;
 pub const DEFAULT_ARGON2_PARALLELISM: u32 = 4;
 
-/// AAD domain separator for encrypted vault backups
+/// AAD domain separators
 const BACKUP_AAD: &[u8] = b"SECUREVAULT_BACKUP_V1";
+const DEK_WRAP_AAD: &[u8] = b"sv:v3:dek";
 
 /// Serializable Argon2id parameters stored in vault metadata for forward-compatible upgrades
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -77,9 +79,25 @@ pub fn generate_nonce() -> [u8; NONCE_SIZE] {
     nonce
 }
 
-/// Derive a 256-bit encryption key from master password using explicit Argon2id parameters
-pub fn derive_key_with_params(
+/// Generate a cryptographically secure random 256-bit Vault Data Encryption Key (DEK)
+pub fn generate_dek() -> Zeroizing<[u8; KEY_SIZE]> {
+    let mut dek = Zeroizing::new([0u8; KEY_SIZE]);
+    OsRng.fill_bytes(dek.as_mut());
+    dek
+}
+
+/// Generate a cryptographically secure Key File (base64-encoded 512-bit random secret)
+pub fn generate_keyfile() -> String {
+    let mut bytes = Zeroizing::new([0u8; KEYFILE_SIZE]);
+    OsRng.fill_bytes(bytes.as_mut());
+    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes.as_slice())
+}
+
+/// Derive a 256-bit Key Encryption Key (KEK) from master password and optional Key File bytes
+/// using length-prefixed domain separation before Argon2id.
+pub fn derive_key_with_keyfile(
     master_password: &str,
+    keyfile: Option<&[u8]>,
     salt: &[u8],
     kdf: &KdfParams,
 ) -> Result<Zeroizing<[u8; KEY_SIZE]>, CryptoError> {
@@ -92,13 +110,68 @@ pub fn derive_key_with_params(
     .map_err(|e| CryptoError::KeyDerivation(e.to_string()))?;
 
     let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-
     let mut key = Zeroizing::new([0u8; KEY_SIZE]);
-    argon2
-        .hash_password_into(master_password.as_bytes(), salt, key.as_mut())
-        .map_err(|e| CryptoError::KeyDerivation(e.to_string()))?;
+
+    match keyfile {
+        None | Some([]) => {
+            argon2
+                .hash_password_into(master_password.as_bytes(), salt, key.as_mut())
+                .map_err(|e| CryptoError::KeyDerivation(e.to_string()))?;
+        }
+        Some(kf_bytes) => {
+            let pw_bytes = master_password.as_bytes();
+            let mut combined = Zeroizing::new(Vec::with_capacity(
+                9 + 4 + pw_bytes.len() + kf_bytes.len(),
+            ));
+            combined.extend_from_slice(b"sv:kf:v1:");
+            combined.extend_from_slice(&(pw_bytes.len() as u32).to_le_bytes());
+            combined.extend_from_slice(pw_bytes);
+            combined.extend_from_slice(kf_bytes);
+
+            argon2
+                .hash_password_into(&combined, salt, key.as_mut())
+                .map_err(|e| CryptoError::KeyDerivation(e.to_string()))?;
+        }
+    }
 
     Ok(key)
+}
+
+/// Derive a 256-bit encryption key from master password using explicit Argon2id parameters
+pub fn derive_key_with_params(
+    master_password: &str,
+    salt: &[u8],
+    kdf: &KdfParams,
+) -> Result<Zeroizing<[u8; KEY_SIZE]>, CryptoError> {
+    derive_key_with_keyfile(master_password, None, salt, kdf)
+}
+
+/// Wrap (encrypt) a 256-bit Vault DEK with the Argon2id KEK using domain-separated AAD
+pub fn wrap_dek(
+    kek: &[u8; KEY_SIZE],
+    dek: &[u8; KEY_SIZE],
+) -> Result<String, CryptoError> {
+    let wrapped = encrypt_with_aad(kek, dek, DEK_WRAP_AAD)?;
+    Ok(base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        wrapped,
+    ))
+}
+
+/// Unwrap (decrypt) a 256-bit Vault DEK using the Argon2id KEK
+pub fn unwrap_dek(
+    kek: &[u8; KEY_SIZE],
+    wrapped_b64: &str,
+) -> Result<Zeroizing<[u8; KEY_SIZE]>, CryptoError> {
+    let raw = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, wrapped_b64)
+        .map_err(|_| CryptoError::InvalidFormat)?;
+    let plain = decrypt_with_aad(kek, &raw, DEK_WRAP_AAD)?;
+    if plain.len() != KEY_SIZE {
+        return Err(CryptoError::InvalidFormat);
+    }
+    let mut dek = Zeroizing::new([0u8; KEY_SIZE]);
+    dek.copy_from_slice(&plain);
+    Ok(dek)
 }
 
 /// Derive a 256-bit encryption key using default Argon2id parameters
@@ -326,5 +399,24 @@ mod tests {
         let restored = decrypt_backup(&backup, "BackupPass123!").unwrap();
         assert_eq!(restored.as_slice(), payload);
         assert!(decrypt_backup(&backup, "WrongBackupPass").is_err());
+    }
+
+    #[test]
+    fn test_envelope_dek_wrap_and_keyfile_separation() {
+        let salt = generate_salt();
+        let kdf = KdfParams::default();
+        let keyfile = generate_keyfile();
+        let kek_with_kf =
+            derive_key_with_keyfile("MasterPass123!", Some(keyfile.as_bytes()), &salt, &kdf)
+                .unwrap();
+        let kek_without_kf =
+            derive_key_with_keyfile("MasterPass123!", None, &salt, &kdf).unwrap();
+        assert_ne!(kek_with_kf.as_ref(), kek_without_kf.as_ref());
+
+        let dek = generate_dek();
+        let wrapped = wrap_dek(&kek_with_kf, &dek).unwrap();
+        let unwrapped = unwrap_dek(&kek_with_kf, &wrapped).unwrap();
+        assert_eq!(dek.as_ref(), unwrapped.as_ref());
+        assert!(unwrap_dek(&kek_without_kf, &wrapped).is_err());
     }
 }

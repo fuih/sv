@@ -743,3 +743,119 @@ body {
   box-shadow: var(--shadow-lg);
   z-index: 2000;
 }
+
+/* =============== TOTP, HEALTH AUDIT, HISTORY & AUTOLOCK =============== */
+.totp-code {
+  letter-spacing: 2px;
+  font-weight: 700;
+  color: var(--accent-primary);
+}
+
+.totp-bar {
+  height: 3px;
+  background: var(--bg-primary);
+  border-radius: 99px;
+  overflow: hidden;
+  margin-top: 6px;
+}
+
+.totp-bar-fill {
+  height: 100%;
+  background: var(--accent-primary);
+  transition: width 0.4s linear;
+}
+
+.totp-bar-fill.expiring {
+  background: #f85149;
+}
+
+.autolock-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.autolock-select {
+  width: auto;
+  padding: 6px 10px;
+  font-size: 12px;
+}
+
+.health-view {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.health-summary-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 12px;
+}
+
+.health-stat-card {
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--border-radius);
+  padding: 16px;
+}
+
+.health-score {
+  font-size: 28px;
+  font-weight: 700;
+  color: var(--accent-primary);
+  margin-top: 4px;
+}
+
+.health-stat-num {
+  font-size: 24px;
+  font-weight: 700;
+  color: var(--text-primary);
+  margin-top: 4px;
+}
+
+.health-section {
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+  border-radius: var(--border-radius);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.health-group-box {
+  background: var(--bg-tertiary);
+  border-radius: var(--border-radius-sm);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.health-issue-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  background: var(--bg-tertiary);
+  border-radius: var(--border-radius-sm);
+}
+
+.history-list {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.history-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 12px;
+  background: var(--bg-tertiary);
+  border-radius: var(--border-radius-sm);
+}

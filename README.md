@@ -1,6 +1,6 @@
 # SecureVault
 
-A local-first, cross-platform desktop password manager built with **Rust**, **Tauri v2**, and **React 19**, paired with a **Manifest V3** browser autofill extension and an authenticated **Native Messaging** IPC bridge.
+A local-first, cross-platform desktop password manager built with **Rust**, **Tauri v2**, and **React 19**, paired with an isolated **Manifest V3** browser autofill extension—engineered around security practices from **Bitwarden** and **KeePassXC**.
 
 ---
 
@@ -8,30 +8,24 @@ A local-first, cross-platform desktop password manager built with **Rust**, **Ta
 
 | Layer | Implementation | Details |
 | :--- | :--- | :--- |
-| **Key Derivation** | **Argon2id** (`v0x13`) | `64 MiB` (`65536 KiB`) memory, `4` iterations, `4` parallelism lanes, `32`-byte `OsRng` salt |
-| **Encryption** | **AES-256-GCM** (`aes-gcm`) | Fresh `12`-byte random nonce per encryption (`nonce \|\| ciphertext \|\| 16-byte tag`) |
-| **Memory Hygiene** | **`zeroize::Zeroizing`** | Derived encryption keys are automatically wiped from memory on drop/lock |
-| **Local Storage** | **Bundled SQLite** (`rusqlite`) | Usernames, passwords, and notes are encrypted individually; strict domain boundary matching |
-| **Extension IPC** | **Authenticated Loopback + Native Messaging** | Desktop app binds `127.0.0.1:0` with a 256-bit `OsRng` per-session token in owner-only `ipc.json` (`0600`); `securevault-native-host` bridges Chrome stdio framing without exposing keys |
-| **Clipboard & Auto-Lock** | **30s Clear + 5m Auto-Lock** | Copied passwords auto-clear after 30s; vault auto-locks after 5 minutes of inactivity with live UI sync |
+| **Envelope Encryption** | **Argon2id KEK → 256-bit DEK** | Master Password (+ optional Key File) derives a Key Encryption Key (`64 MiB`, `4` iterations, `4` lanes, stored KDF params) that wraps a random 256-bit Vault DEK (`sv:v3:dek` AAD), enabling instant O(1) master-key rotation |
+| **Optional Key File** | **512-bit CSPRNG `.svkey`** | KeePassXC-style second possession factor mixed with Master Password via length-prefixed domain separation (`sv:kf:v1:`) before Argon2id |
+| **Field Encryption & AAD** | **AES-256-GCM + per-field AAD** | Every field—including `site_name`, `site_url`, `username`, `password`, `notes`, `totp_secret`, and `password_history`—is encrypted with a fresh 12-byte nonce and bound to its `(row_id, field)` via AAD |
+| **Local Storage** | **Hardened Bundled SQLite** | Owner-only `0600` file permissions, `WAL` mode, `synchronous=FULL`, `secure_delete=ON`, fault-tolerant row decryption, and strict exact-host URL matching |
+| **Memory & Secret Hygiene** | **`Zeroizing` + On-Demand Decryption** | DEK and secret inputs are wiped on drop; UI and extension list views hold metadata summaries only and fetch single secrets on-demand with 30s reveal/clipboard auto-clear and failed-unlock exponential backoff |
+| **Browser Extension IPC** | **Closed Shadow DOM + Authenticated Loopback** | Content script runs only on HTTPS/localhost inside a **closed Shadow DOM** requiring `event.isTrusted` clicks and browser-verified `sender.url`; `securevault-native-host` talks over bounded `127.0.0.1` IPC authenticated by a 256-bit `OsRng` token (`0600` `ipc.json`) |
 
 ---
 
 ## Core Features
 
-- **Vault Lifecycle:** Initialize, unlock, lock, auto-lock with live UI sync, and atomic **Change Master Password** (re-encrypts all entries under a fresh salt/key in a SQLite transaction).
-- **Credential Management:** Create, read, update, delete (locked-vault protected), search, and domain-safe URL lookup.
-- **CSPRNG Password Generator & Strength Evaluator:** Configurable character sets with Fisher-Yates shuffle via `OsRng` and bit-entropy classification (`Weak`, `Fair`, `Strong`, `VeryStrong`).
-- **Browser Extension (`Manifest V3`) & Native Host (`securevault-native-host`):** Content-script login/signup overlay, popup quick-autofill, live sync (`vault-updated` Tauri event), and installers for Linux, macOS, and Windows.
-
----
-
-## Downloads
-
-Prebuilt desktop installers and `securevault-native-host` binaries are built by GitHub Actions on tagged releases (`v*`) on the **[Releases](https://github.com/fuih/sv/releases)** page:
-
-- **Linux:** `.AppImage`, `.deb`, `.rpm`, `securevault-native-host-linux-x64`
-- **Windows:** `-setup.exe`, `.msi`, `securevault-native-host-windows-x64.exe`
+- **Envelope Vault Lifecycle & Key Files:** Create, unlock, auto-lock (configurable 1m / 5m / 15m / 30m), optional `.svkey` Key File 2FA, and instant master password / key-file rotation.
+- **Built-in RFC 6238 TOTP Authenticator:** Store encrypted Base32 secrets or `otpauth://totp/...` URIs with live rotating 6-digit codes and countdown progress bar.
+- **Vault Health Audit:** Offline hygiene scan flagging weak/fair passwords, reused password groups, aging credentials (>180 days), and 2FA adoption—without exposing plaintext secrets.
+- **Encrypted Password History:** Automatically archives up to the last 5 encrypted previous passwords whenever an entry is updated.
+- **Password & Diceware Passphrase Generator:** CSPRNG (`OsRng`) random character passwords and 256-word Diceware passphrases with repetition-aware bit-entropy scoring.
+- **Encrypted Portable Backups:** Export and import `.svbackup.json` archives encrypted with dedicated Argon2id salt + AES-256-GCM (`SECUREVAULT_BACKUP_V1` AAD).
+- **Manifest V3 Browser Extension & Native Host (`securevault-native-host`):** Isolated autofill, popup quick-fill, live `vault-updated` desktop sync, and Linux/macOS/Windows host installers.
 
 ---
 
@@ -41,9 +35,16 @@ Prebuilt desktop installers and `securevault-native-host` binaries are built by 
 sv/
 ├── .github/workflows/build.yml        # CI tests (Ubuntu + Windows) & tagged release builds
 ├── securevault-app/                   # Tauri v2 + React 19 + TypeScript desktop app
-│   ├── src/                           # React frontend (vault UI, generator, master password rotation)
-│   └── src-tauri/src/                 # Rust backend (crypto.rs, database.rs, password.rs, commands.rs, ipc.rs, bin/native_host.rs)
-└── securevault-extension/             # Manifest V3 browser extension & Linux/macOS/Windows host installers
+│   ├── src/                           # React UI (vault, TOTP, Health Audit, Passphrases, Backups)
+│   └── src-tauri/src/
+│       ├── crypto.rs                  # Argon2id KEK, Envelope DEK wrap, AES-256-GCM + AAD, backups
+│       ├── database.rs                # Hardened SQLite vault, history, health audit, auto-migration
+│       ├── totp.rs                    # Pure-Rust RFC 6238 TOTP & otpauth:// URI parser
+│       ├── password.rs                # CSPRNG password & Diceware passphrase generator
+│       ├── commands.rs                # Non-blocking Tauri commands, unlock backoff, on-demand secrets
+│       ├── ipc.rs                     # Bounded, token-authenticated loopback IPC & native framing
+│       └── bin/native_host.rs         # Chrome/Chromium Native Messaging stdio host binary
+└── securevault-extension/             # Manifest V3 extension & Linux/macOS/Windows host installers
 ```
 
 ---
@@ -64,8 +65,11 @@ npm run tauri dev
 # Build desktop installer / bundle
 npm run tauri build
 
-# Build the browser Native Messaging Host binary
+# Run Rust unit, crypto, TOTP, database, and IPC tests
 cd src-tauri
+cargo test --lib
+
+# Build the browser Native Messaging Host binary
 cargo build --release --bin securevault-native-host
 ```
 
